@@ -4185,6 +4185,9 @@ void showMsgEditor(int idx) {
 
   lv_keyboard_set_textarea(kb, ta);
   lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_UPPER);
+  // Show the cursor: LVGL draws it only on a focused textarea
+  lv_obj_add_state(ta, LV_STATE_FOCUSED);
+  lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST);
 
   msgEditorKb = kb;
 }
