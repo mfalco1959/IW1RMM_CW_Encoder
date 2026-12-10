@@ -32,7 +32,8 @@ Basato sul firmware originale di VK2IDL, esteso e adattato per il CYD.
 
 - WinKey WK3 via USB Serial (1200 baud)
 - K3NG ASCII command set via Serial e BLE Nordic UART
-- LVGL touchscreen UI (5 tab)
+- Modalità WiFi (in alternativa al BLE): pagina web, orologio NTP, spot DX cluster, condizioni solari/bande
+- LVGL touchscreen UI (5 tab, incluso **Tools**: trainer CW, analisi della manipolazione, orologio/ID, log QSO)
 - Modalità keyer: Iambic A/B, Bug, Auto, Ultimatic
 - SD card playback con logging CSV
 - QRSS / HSCW / Beacon / Contest
@@ -41,6 +42,35 @@ Basato sul firmware originale di VK2IDL, esteso e adattato per il CYD.
 - Farnsworth, Prosign, DAH ratio, Spacing weight
 - Memorie K3NG A–Z (NVS)
 - Messaggi preimpostati (6 slot, NVS)
+
+---
+
+## Tab Tools
+
+Il vecchio tab *Spare* diventa **Tools**, con strumenti per l'esercizio e per la stazione. Usano il decoder del paddle e il sidetone già presenti; non serve altro hardware.
+
+| Strumento | Funzione |
+|-----------|----------|
+| **Trainer** | Il keyer trasmette un gruppo, tu lo ripeti col paddle e ricevi il punteggio (*KEY IT*), oppure lo trasmette e poi mostra la soluzione (*LISTEN*). Set: **Koch** (aggiunge il carattere successivo dopo 9 risposte giuste su 10), lettere casuali, nominativi, parole CW comuni. Il pulsante **Farnsworth** (5–18 WPM effettivi) allunga le spaziature mentre il trainer è aperto; all'uscita viene ripristinata la tua impostazione Farnsworth. |
+| **My Fist** | Misura i tempi reali di tasto giù e delle pause e mostra velocità, spaziatura tra lettere e tra parole (in unità di punto, ideali 3 e 7) e un istogramma. In modalità MANUAL (tasto verticale) controlla anche rapporto linea/punto e regolarità; in Iambic gli elementi li genera il keyer, quindi conta solo la spaziatura. |
+| **Clock / ID** | Grande orologio UTC, ora locale con offset a passi di 30 minuti (es. UTC+5:30), timer QSO e promemoria ID ogni 10 minuti: *REMIND* mostra un avviso, *AUTO* trasmette `DE <nominativo>` quando non stai manipolando. |
+| **QSO Log** | Nominativo, banda, RST inviato/ricevuto e una nota, salvati in formato ADIF in `/qsolog.adi` sulla SD, importabili in qualsiasi programma di log. |
+
+Trainer e My Fist tengono disattivata l'uscita TX (My Fist ha un pulsante TX per esercitarsi in aria). Nominativo e offset UTC sono salvati in NVS (namespace `cydtools`).
+
+---
+
+## Modalità WiFi
+
+Bluetooth e WiFi funzionano **uno alla volta** (Settings → *Switch radio to WiFi / Bluetooth*, il keyer si riavvia). In modalità WiFi lo stack Bluetooth non viene avviato e la sua memoria torna disponibile; il pulsante BT in Settings mostra lo stato WiFi e apre *Tools → Setup*.
+
+- **Setup** (tab Tools): ricerca reti, password, nominativo e DX cluster (predefinito `dxc.ve7cc.net:23`). Senza rete, o se non è raggiungibile entro 20 s, il keyer crea un proprio access point **CYD-Morse** (password `morse1234`, pagina su `http://192.168.4.1`).
+- **Orologio**: sincronizzato via NTP alla connessione e ogni 6 ore, e scritto sul DS3231 se presente.
+- **Pagina web** su `http://cydmorse.local` (o l'IP mostrato in Setup): invio testo, STOP, testo trasmesso/decodificato in tempo reale, console comandi K3NG, modifica delle memorie A–Z e dei 6 messaggi preimpostati, spot DX, dati solari, download del log QSO e dei file della SD, impostazione di nominativo/offset UTC/WiFi, regolazione dell'orologio dal browser.
+- **DX Spots** (tab Tools): DX cluster via telnet con il tuo nominativo, filtro solo CW; tocca uno spot per registrarlo nel log.
+- **Solar** (tab Tools): SFI, SSN, A/K, raggi X e condizioni delle bande HF da hamqsl.com (N0NBH), ogni ora.
+
+Note: il pool LVGL da 48 KB ora viene allocato dall'heap in `lv_init()` (`LV_MEM_POOL_ALLOC`) invece che come array statico, così le librerie WiFi e Bluetooth entrano entrambe nella RAM statica. I dati solari sono scaricati in HTTPS senza verifica del certificato (dati pubblici in sola lettura); il download viene saltato se la memoria è scarsa.
 
 ---
 
