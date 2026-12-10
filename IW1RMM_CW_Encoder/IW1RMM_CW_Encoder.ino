@@ -22,6 +22,7 @@
 #include "esp_bt.h"
 #include "nvs_flash.h"
 #include <Wire.h>
+#include "cyd_tools.h"  // Tools tab add-ons (trainer, fist, clock, log)
 //RTC
 #define DS3231_I2C_ADDRESS 0x68
 bool rtcHardwareFound = false;
@@ -899,6 +900,7 @@ void setup() {
   loadPreferences();
   gmtOffsetHours = preferences.getLong("gmt_off", 1);  // Carica il GMT salvato, default 1
   preferences.end();
+  toolsInitEarly();  // Tools tab: event queue, callsign, UTC offset
   Serial.println("Step 2: Pins...");
   bleSend("Step 2: Pins...\n");
   setupPins();
@@ -1318,7 +1320,7 @@ void createUI() {
   tabMorse2 = lv_tabview_add_tab(tabview, "Morse 2");
   tabSD = lv_tabview_add_tab(tabview, "SD");
   tabSettings = lv_tabview_add_tab(tabview, "Settings");
-  tabSpare = lv_tabview_add_tab(tabview, "Spare");
+  tabSpare = lv_tabview_add_tab(tabview, "Tools");
   lv_obj_clear_flag(tabMorse1, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_clear_flag(tabMorse2, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_pad_all(tabMorse1, 0, 0);
@@ -3384,9 +3386,7 @@ void checkSerialBle() {
 }
 
 void createTabSpare() {
-  lv_obj_t *label = lv_label_create(tabSpare);
-  lv_label_set_text(label, "Spare Tab\n(Reserved for future features)");
-  lv_obj_center(label);
+  toolsCreateTab(tabSpare);
 }
 
 // ============================================================================
@@ -5014,6 +5014,7 @@ void paddle_morse_On() {
     dac1.enable();
   }  // sidetone sempre
   postDisplay(DISP_TX_LED, 1);
+  toolsOnKeyDown();
 }
 void paddle_morse_Off() {
   LOCK();
@@ -5022,6 +5023,7 @@ void paddle_morse_Off() {
   if (txOn) digitalWrite(MORSE_OUT, LOW);
   dac1.disable();
   postDisplay(DISP_TX_LED, 0);
+  toolsOnKeyUp();
 }
 
 void paddle_beginDIT() {
@@ -5088,6 +5090,7 @@ void printDitDah() {
       if (morseNum >= 0 && morseNum < mySetSize && mySet[morseNum] != 0) {
         char decoded = mySet[morseNum];
         postDisplayChar(decoded);
+        toolsOnPaddleChar(decoded);
         // \E Echo paddle: rimanda carattere decodificato su Serial e BLE
         LOCK();
         bool echo = echoEnabled;
@@ -5112,6 +5115,7 @@ void printDitDah() {
     paddleInTime = millis();
     if ((paddleInTime - paddleOutTime) >= elementL * 7) {
       postDisplayChar(' ');
+      toolsOnPaddleChar(' ');
       paddleSpace = false;
     }
   }
@@ -6664,6 +6668,8 @@ void loop() {
 
   // SD Player: inietta prossimo carattere nel buffer morse quando in play
   sdPlayerTask();
+
+  toolsLoop();  // Tools tab (trainer, fist, clock/ID, log)
 
   // Aggiorna label freq/vol/wpm nel tab SD ogni 2 secondi
   static uint32_t lastSdInfoMs = 0;
