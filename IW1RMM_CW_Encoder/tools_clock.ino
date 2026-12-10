@@ -88,7 +88,7 @@ static void clkRefresh() {
   } else {
     lv_label_set_text(clk.lblUtc, "--:--:--");
     lv_label_set_text(clk.lblLocal, "Clock not set");
-    lv_label_set_text(clk.lblDate, "Set with the \\Z command (Serial or BLE)");
+    lv_label_set_text(clk.lblDate, radioModeIsWifi() ? "Waiting for WiFi time (NTP)..." : "Set via WiFi, web page or \\Z command");
   }
   lv_label_set_text(clk.lblTz, fmtOffset(tzOffsetMin).c_str());
   uint32_t q = clk.qsoElapsed + (clk.qsoRunning ? millis() - clk.qsoStartMs : 0);

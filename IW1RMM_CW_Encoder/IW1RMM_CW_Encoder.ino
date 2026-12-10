@@ -22,7 +22,7 @@
 #include "esp_bt.h"
 #include "nvs_flash.h"
 #include <Wire.h>
-#include "cyd_tools.h"  // Tools tab add-ons (trainer, fist, clock, log)
+#include "cyd_tools.h"  // Tools tab add-ons (trainer, fist, clock, log, WiFi)
 //RTC
 #define DS3231_I2C_ADDRESS 0x68
 bool rtcHardwareFound = false;
@@ -900,6 +900,7 @@ void setup() {
   loadPreferences();
   gmtOffsetHours = preferences.getLong("gmt_off", 1);  // Carica il GMT salvato, default 1
   preferences.end();
+  radioModeLoad();   // Bluetooth or WiFi (one at a time)
   toolsInitEarly();  // Tools tab: event queue, callsign, UTC offset
   Serial.println("Step 2: Pins...");
   bleSend("Step 2: Pins...\n");
@@ -940,8 +941,9 @@ void setup() {
 
   // Ticker inizializzato: stringBuf_L3/L2/L1 vuote, label mostrano "Ready"
 
-  Serial.println("Step 7: Bluetooth & Tasks...");
-  bleSetup();
+  Serial.println(radioModeIsWifi() ? "Step 7: WiFi & Tasks..." : "Step 7: Bluetooth & Tasks...");
+  if (radioModeIsWifi()) netSetup();
+  else bleSetup();
   setupTasks();
 
   Serial.println("\n=== INIT COMPLETE ===\n");
@@ -2293,7 +2295,12 @@ void createTabSettings() {
   lv_obj_set_style_text_font(lBle, &lv_font_montserrat_12, 0);
   lv_obj_center(lBle);
   lv_obj_add_event_cb(btnBle, onBleToggle, LV_EVENT_CLICKED, NULL);
+  if (radioModeIsWifi()) {
+    toolsBtnSetText(btnBle, "WiFi: ...");
+    lv_obj_set_style_bg_color(btnBle, lv_color_hex(0x1F4F7F), 0);
+  }
 
+  toolsCreateSettingsButtons(tabSettings);  // Switch radio: Bluetooth / WiFi
 }  // Fine funzione
 
 // Event handler Farnsworth toggle
@@ -2825,7 +2832,7 @@ void bleStop() {
 }
 
 void updateBleButton() {
-  if (!btnBle) return;
+  if (!btnBle || radioModeIsWifi()) return;
   lv_obj_t *label = lv_obj_get_child(btnBle, 0);
   if (!label) return;
 
@@ -2865,6 +2872,10 @@ void bleInit() {
   Serial.println("BLE: Advertising started");
 }
 void onBleToggle(lv_event_t *e) {
+  if (radioModeIsWifi()) {
+    netSetupOpen();  // in WiFi mode this button shows WiFi status
+    return;
+  }
   if (bleEnabled) {
     bleStop();
     updateBleButton();
@@ -2891,6 +2902,7 @@ void onBleToggle(lv_event_t *e) {
 }
 */
 void bleSend(const String &data) {
+  webCaptureAppend(data);  // web console shows command replies
   if (!bleEnabled || !bleClientConnected || !bleTxCharacteristic) return;
   bleTxCharacteristic->setValue(data.c_str());
   bleTxCharacteristic->notify();
@@ -3404,6 +3416,7 @@ void processDisplayQueue() {
 
       case DISP_TX_BAR:
         lvgl_appendTxBar(m.payload.ch);
+        webMonitorAppend(m.payload.ch);
         break;
 
       case DISP_CLEAR:
@@ -6669,7 +6682,8 @@ void loop() {
   // SD Player: inietta prossimo carattere nel buffer morse quando in play
   sdPlayerTask();
 
-  toolsLoop();  // Tools tab (trainer, fist, clock/ID, log)
+  toolsLoop();  // Tools tab (trainer, fist, clock/ID, log, DX, solar)
+  netLoop();    // WiFi mode: web page
 
   // Aggiorna label freq/vol/wpm nel tab SD ogni 2 secondi
   static uint32_t lastSdInfoMs = 0;

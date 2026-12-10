@@ -1,6 +1,7 @@
 // ============================================================================
 // cyd_tools.h — shared declarations for the "Tools" tab add-ons
 //   Trainer, Fist analyzer, Station clock, QSO log  (tools_*.ino)
+//   Radio mode, WiFi, NTP, Web page, DX cluster, Solar  (net_*.ino)
 // Included by IW1RMM_CW_Encoder.ino right after the library includes, so every
 // .ino tab (concatenated by Arduino into one unit) can use these.
 // ============================================================================
@@ -26,6 +27,7 @@ void toolsOnKeyDown();                // morseTask: paddle/key tone on
 void toolsOnKeyUp();                  // morseTask: paddle/key tone off
 void toolsOnPaddleChar(char c);       // morseTask: decoded paddle char (' ' = word gap)
 void toolsLoop();                     // loop(): drains events, timers, UI refresh
+void toolsCreateSettingsButtons(lv_obj_t *tabSettings);  // radio-mode button
 
 // Common UI helpers (tools_core.ino)
 lv_obj_t *toolsScreenOpen(const char *title, void (*onClose)());
@@ -39,7 +41,9 @@ void toolsBtnSetText(lv_obj_t *btn, const char *txt);
 void toolsToast(const char *msg, uint32_t ms = 2500, uint32_t color = 0x0066CC);
 lv_obj_t *toolsKeyboardFor(lv_obj_t *parent, lv_obj_t *ta);
 void toolsSetTxSuppressed(bool on);   // trainer/fist: keep TX key line off
+void onRadioBtn(lv_event_t *e);       // radio-mode confirm popup
 extern uint32_t toolsLastKeyMs;
+String jsonEsc(const String &s);
 
 // Station info (tools_clock.ino)
 extern String stationCall;            // operator callsign ("" if unset)
@@ -74,3 +78,51 @@ void qlogPrefill(const char *call, const char *band);
 void qlogLoop();
 const char *bandFromKHz(float khz);
 
+// ---------------------------------------------------------------------------
+// Radio / network (net_*.ino)
+// ---------------------------------------------------------------------------
+enum RadioMode : uint8_t { RADIO_BT = 0, RADIO_WIFI = 1 };
+extern RadioMode radioMode;
+RadioMode radioModeLoad();
+void radioModeSwitch(RadioMode m);    // saves + reboots
+bool radioModeIsWifi();
+
+void netSetup();                      // WiFi mode only
+void netLoop();                       // loop(): web server + UI refresh
+void netSetupOpen();                  // "Setup" screen (radio, WiFi, callsign, DX)
+String netStatusLine();
+String netStatusJson();
+String netGetSsid();
+String netGetDx();
+void netGetDxHost(String &h, uint16_t &p);
+void netSetFromWeb(const String &ssid, const String &pass, const String &dx);
+void webLoop();
+void dxTaskStep(bool online);
+void solarTaskStep(bool online);
+void webCaptureAppend(const String &s);  // from bleSend(): capture command output
+void webMonitorAppend(char c);           // from display queue: live TX/RX text
+
+struct DxSpot {
+  char time[6];
+  float khz;
+  char call[14];
+  char spotter[14];
+  char comment[34];
+};
+#define DX_MAX_SPOTS 30
+void dxOpen();
+void dxLoop();
+void dxEnable();
+
+struct SolarData {
+  bool valid;
+  char sfi[8], ssn[8], aidx[8], kidx[8], xray[8], geomag[16], noise[12], updated[32];
+  char band[4][2][6];  // 80-40,30-20,17-15,12-10  x  day/night  ("Good"/"Fair"/"Poor")
+};
+void solarOpen();
+void solarLoop();
+
+// Shared network state (written by netTask, read by loop) — guard with netLock
+extern SemaphoreHandle_t netMutex;
+#define NET_LOCK() xSemaphoreTake(netMutex, portMAX_DELAY)
+#define NET_UNLOCK() xSemaphoreGive(netMutex)

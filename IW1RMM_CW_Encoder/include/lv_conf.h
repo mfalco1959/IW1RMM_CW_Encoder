@@ -10,7 +10,14 @@
 /*====================
    MEMORY SETTINGS
  *====================*/
-#define LV_MEM_SIZE (48 * 1024U)  // 64KB for 5 tabs + buttons + labels
+// LVGL keeps its own fixed 48 KB pool (as originally), but the pool is taken
+// from the heap at lv_init() instead of being a static array, so the WiFi and
+// Bluetooth libraries both fit in static RAM. Being reserved at boot, the UI
+// never competes with WiFi/TLS for memory.
+#define LV_MEM_CUSTOM 0
+#define LV_MEM_SIZE (48 * 1024U)
+#define LV_MEM_POOL_INCLUDE <stdlib.h>
+#define LV_MEM_POOL_ALLOC malloc
 
 /*====================
    HAL SETTINGS

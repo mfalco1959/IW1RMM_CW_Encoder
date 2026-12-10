@@ -32,6 +32,7 @@ Basato sul firmware originale di VK2IDL, esteso e adattato per il CYD.
 
 - WinKey WK3 via USB Serial (1200 baud)
 - K3NG ASCII command set via Serial e BLE Nordic UART
+- Modalità WiFi (in alternativa al BLE): pagina web, orologio NTP, spot DX cluster, condizioni solari/bande
 - LVGL touchscreen UI (5 tab, incluso **Tools**: trainer CW, analisi della manipolazione, orologio/ID, log QSO)
 - Modalità keyer: Iambic A/B, Bug, Auto, Ultimatic
 - SD card playback con logging CSV
@@ -56,6 +57,20 @@ Il vecchio tab *Spare* diventa **Tools**, con strumenti per l'esercizio e per la
 | **QSO Log** | Nominativo, banda, RST inviato/ricevuto e una nota, salvati in formato ADIF in `/qsolog.adi` sulla SD, importabili in qualsiasi programma di log. |
 
 Trainer e My Fist tengono disattivata l'uscita TX (My Fist ha un pulsante TX per esercitarsi in aria). Nominativo e offset UTC sono salvati in NVS (namespace `cydtools`).
+
+---
+
+## Modalità WiFi
+
+Bluetooth e WiFi funzionano **uno alla volta** (Settings → *Switch radio to WiFi / Bluetooth*, il keyer si riavvia). In modalità WiFi lo stack Bluetooth non viene avviato e la sua memoria torna disponibile; il pulsante BT in Settings mostra lo stato WiFi e apre *Tools → Setup*.
+
+- **Setup** (tab Tools): ricerca reti, password, nominativo e DX cluster (predefinito `dxc.ve7cc.net:23`). Senza rete, o se non è raggiungibile entro 20 s, il keyer crea un proprio access point **CYD-Morse** (password `morse1234`, pagina su `http://192.168.4.1`).
+- **Orologio**: sincronizzato via NTP alla connessione e ogni 6 ore, e scritto sul DS3231 se presente.
+- **Pagina web** su `http://cydmorse.local` (o l'IP mostrato in Setup): invio testo, STOP, testo trasmesso/decodificato in tempo reale, console comandi K3NG, modifica delle memorie A–Z e dei 6 messaggi preimpostati, spot DX, dati solari, download del log QSO e dei file della SD, impostazione di nominativo/offset UTC/WiFi, regolazione dell'orologio dal browser.
+- **DX Spots** (tab Tools): DX cluster via telnet con il tuo nominativo, filtro solo CW; tocca uno spot per registrarlo nel log.
+- **Solar** (tab Tools): SFI, SSN, A/K, raggi X e condizioni delle bande HF da hamqsl.com (N0NBH), ogni ora.
+
+Note: il pool LVGL da 48 KB ora viene allocato dall'heap in `lv_init()` (`LV_MEM_POOL_ALLOC`) invece che come array statico, così le librerie WiFi e Bluetooth entrano entrambe nella RAM statica. I dati solari sono scaricati in HTTPS senza verifica del certificato (dati pubblici in sola lettura); il download viene saltato se la memoria è scarsa.
 
 ---
 

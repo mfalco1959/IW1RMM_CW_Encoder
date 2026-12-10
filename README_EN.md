@@ -32,6 +32,7 @@ Based on the original firmware by VK2IDL, extended and adapted for the CYD platf
 
 - WinKey WK3 via USB Serial (1200 baud)
 - K3NG ASCII command set via Serial and BLE Nordic UART
+- WiFi mode (instead of BLE): web page, NTP clock, DX cluster spots, solar/band conditions
 - LVGL touchscreen UI (5 tabs, including **Tools**: CW trainer, fist analyzer, station clock/ID, QSO log)
 - Keyer modes: Iambic A/B, Bug, Auto, Ultimatic
 - SD card playback with CSV logging
@@ -56,6 +57,20 @@ The former *Spare* tab is now **Tools**, with practice and station aids. They us
 | **QSO Log** | Callsign, band, RST sent/received and a note, saved as ADIF to `/qsolog.adi` on the SD card for import into any logging program. |
 
 Trainer and My Fist keep the TX key line off (My Fist has a TX button if you want to practise on the air). The station callsign and UTC offset are stored in NVS (namespace `cydtools`).
+
+---
+
+## WiFi mode
+
+Bluetooth and WiFi run **one at a time** (Settings → *Switch radio to WiFi / Bluetooth*, the keyer restarts). In WiFi mode the Bluetooth stack is never started and its memory is returned to the heap; the BT button in Settings shows the WiFi status and opens *Tools → Setup*.
+
+- **Setup** (Tools tab): scan for networks, enter the password, callsign and DX cluster (default `dxc.ve7cc.net:23`). Without a network, or if it cannot be reached within 20 s, the keyer opens its own access point **CYD-Morse** (password `morse1234`, page at `http://192.168.4.1`).
+- **Clock**: set from NTP at connection and every 6 hours, and written to the DS3231 if fitted.
+- **Web page** at `http://cydmorse.local` (or the IP shown in Setup): send text, STOP, live sent/decoded text, K3NG command console, edit memories A–Z and the 6 preset messages, DX spots, solar data, download the QSO log and SD files, set callsign/UTC offset/WiFi, set the clock from the browser.
+- **DX Spots** (Tools tab): DX cluster over telnet, logged in with your callsign, CW-only filter; tap a spot to log it.
+- **Solar** (Tools tab): SFI, SSN, A/K, X-ray and HF band conditions from hamqsl.com (N0NBH), hourly.
+
+Notes: LVGL's 48 KB pool is now allocated from the heap at `lv_init()` (`LV_MEM_POOL_ALLOC`) instead of a static array, so the WiFi and Bluetooth libraries both fit in static RAM. The solar data is fetched over HTTPS without certificate verification (public, read-only data); the fetch is skipped if memory is short.
 
 ---
 

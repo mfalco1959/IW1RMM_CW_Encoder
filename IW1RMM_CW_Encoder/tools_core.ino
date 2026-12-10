@@ -207,43 +207,79 @@ static void onToolTrainer(lv_event_t *e) { trainerOpen(); }
 static void onToolFist(lv_event_t *e) { fistOpen(); }
 static void onToolClock(lv_event_t *e) { clockOpen(); }
 static void onToolLog(lv_event_t *e) { qlogOpen(); }
+static void onToolDx(lv_event_t *e) { dxOpen(); }
+static void onToolSolar(lv_event_t *e) { solarOpen(); }
+static void onToolSetup(lv_event_t *e) { netSetupOpen(); }
 
 void toolsCreateTab(lv_obj_t *tab) {
   lv_obj_clear_flag(tab, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_pad_all(tab, 0, 0);
   toolsTabStatus = toolsLabel(tab, "", 6, 6, &lv_font_montserrat_12, 0x9AD0FF);
   lv_label_set_long_mode(toolsTabStatus, LV_LABEL_LONG_DOT);
-  lv_obj_set_width(toolsTabStatus, 308);
+  lv_obj_set_width(toolsTabStatus, 222);
+  toolsBtn(tab, LV_SYMBOL_SETTINGS " Setup", 232, 2, 84, 24, onToolSetup, 0x555555);
 
   struct {
     const char *txt;
     lv_event_cb_t cb;
     uint32_t col;
-  } items[4] = {
+  } items[6] = {
     { LV_SYMBOL_AUDIO "\nTrainer", onToolTrainer, 0x1F6F3F },
     { LV_SYMBOL_EDIT "\nMy Fist", onToolFist, 0x6F4A1F },
     { LV_SYMBOL_BELL "\nClock / ID", onToolClock, 0x1F4F7F },
     { LV_SYMBOL_LIST "\nQSO Log", onToolLog, 0x5A2D7A },
+    { LV_SYMBOL_GPS "\nDX Spots", onToolDx, 0x7A2D2D },
+    { LV_SYMBOL_CHARGE "\nSolar", onToolSolar, 0x7A6A1F },
   };
-  for (int i = 0; i < 4; i++) {
-    int col = i % 2, row = i / 2;
-    toolsBtn(tab, items[i].txt, 6 + col * 156, 30 + row * 90, 150, 84, items[i].cb, items[i].col,
-             &lv_font_montserrat_16);
+  for (int i = 0; i < 6; i++) {
+    int col = i % 3, row = i / 3;
+    toolsBtn(tab, items[i].txt, 6 + col * 104, 32 + row * 90, 98, 84, items[i].cb, items[i].col,
+             &lv_font_montserrat_14);
   }
 }
 
 static void toolsRefreshTabStatus() {
   if (!toolsTabStatus) return;
-  String s = stationCall.length() ? stationCall : String("Set your callsign in Clock / ID");
-  if (toolsClockValid()) {
-    time_t u = toolsUtcNow();
-    struct tm t;
-    gmtime_r(&u, &t);
-    char b[16];
-    snprintf(b, sizeof(b), "   %02d:%02dZ", t.tm_hour, t.tm_min);
-    s += b;
-  }
+  String s = netStatusLine();
+  if (stationCall.length()) s = stationCall + "  " + s;
   lv_label_set_text(toolsTabStatus, s.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// Settings tab: radio mode button (Bluetooth <-> WiFi, one at a time)
+// ---------------------------------------------------------------------------
+static void onRadioConfirm(lv_event_t *e) {
+  closePopup();
+  radioModeSwitch(radioMode == RADIO_WIFI ? RADIO_BT : RADIO_WIFI);
+}
+void onRadioBtn(lv_event_t *e) {
+  lv_obj_t *box = createPopupBase(radioMode == RADIO_WIFI ? "Switch to Bluetooth?" : "Switch to WiFi?");
+  lv_obj_t *l = lv_label_create(box);
+  lv_label_set_text(l, "Only one radio runs at a time.\nThe keyer will restart.");
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_12, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(0xDDDDDD), 0);
+  lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 26);
+  lv_obj_t *ok = lv_btn_create(box);
+  lv_obj_set_size(ok, 100, 30);
+  lv_obj_align(ok, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+  lv_obj_set_style_bg_color(ok, lv_color_hex(0x007700), 0);
+  lv_obj_t *lo = lv_label_create(ok);
+  lv_label_set_text(lo, "Restart");
+  lv_obj_center(lo);
+  lv_obj_add_event_cb(ok, onRadioConfirm, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *no = lv_btn_create(box);
+  lv_obj_set_size(no, 100, 30);
+  lv_obj_align(no, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+  lv_obj_set_style_bg_color(no, lv_color_hex(0x770000), 0);
+  lv_obj_t *ln = lv_label_create(no);
+  lv_label_set_text(ln, "Cancel");
+  lv_obj_center(ln);
+  lv_obj_add_event_cb(no, onPopupCancel, LV_EVENT_CLICKED, NULL);
+}
+
+void toolsCreateSettingsButtons(lv_obj_t *tab) {
+  const char *txt = radioMode == RADIO_WIFI ? LV_SYMBOL_BLUETOOTH "  Switch radio to Bluetooth" : LV_SYMBOL_WIFI "  Switch radio to WiFi";
+  toolsBtn(tab, txt, 10, 170, 290, 30, onRadioBtn, 0x444444);
 }
 
 // ---------------------------------------------------------------------------
@@ -269,11 +305,20 @@ void toolsLoop() {
   fistLoop();
   clockLoop();  // ID reminder runs even when the clock screen is closed
   qlogLoop();
+  dxLoop();
+  solarLoop();
 
   static uint32_t lastStatus = 0;
   if (millis() - lastStatus > 2000) {
     lastStatus = millis();
     toolsRefreshTabStatus();
+    if (radioModeIsWifi() && btnBle) {  // Settings: status button shows WiFi
+      String st = netStatusLine();
+      if (st.startsWith("AP")) st = "WiFi: setup AP";
+      st.replace("WiFi ", "WiFi: ");
+      if (st.length() > 20) st = st.substring(0, 20);
+      toolsBtnSetText(btnBle, st.c_str());
+    }
   }
 }
 
