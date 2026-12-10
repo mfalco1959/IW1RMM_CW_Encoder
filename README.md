@@ -32,7 +32,7 @@ Basato sul firmware originale di VK2IDL, esteso e adattato per il CYD.
 
 - WinKey WK3 via USB Serial (1200 baud)
 - K3NG ASCII command set via Serial e BLE Nordic UART
-- LVGL touchscreen UI (5 tab)
+- LVGL touchscreen UI (5 tab, incluso **Tools**: trainer CW, analisi della manipolazione, orologio/ID, log QSO)
 - Modalità keyer: Iambic A/B, Bug, Auto, Ultimatic
 - SD card playback con logging CSV
 - QRSS / HSCW / Beacon / Contest
@@ -41,6 +41,21 @@ Basato sul firmware originale di VK2IDL, esteso e adattato per il CYD.
 - Farnsworth, Prosign, DAH ratio, Spacing weight
 - Memorie K3NG A–Z (NVS)
 - Messaggi preimpostati (6 slot, NVS)
+
+---
+
+## Tab Tools
+
+Il vecchio tab *Spare* diventa **Tools**, con strumenti per l'esercizio e per la stazione. Usano il decoder del paddle e il sidetone già presenti; non serve altro hardware.
+
+| Strumento | Funzione |
+|-----------|----------|
+| **Trainer** | Il keyer trasmette un gruppo, tu lo ripeti col paddle e ricevi il punteggio (*KEY IT*), oppure lo trasmette e poi mostra la soluzione (*LISTEN*). Set: **Koch** (aggiunge il carattere successivo dopo 9 risposte giuste su 10), lettere casuali, nominativi, parole CW comuni. Il pulsante **Farnsworth** (5–18 WPM effettivi) allunga le spaziature mentre il trainer è aperto; all'uscita viene ripristinata la tua impostazione Farnsworth. |
+| **My Fist** | Misura i tempi reali di tasto giù e delle pause e mostra velocità, spaziatura tra lettere e tra parole (in unità di punto, ideali 3 e 7) e un istogramma. In modalità MANUAL (tasto verticale) controlla anche rapporto linea/punto e regolarità; in Iambic gli elementi li genera il keyer, quindi conta solo la spaziatura. |
+| **Clock / ID** | Grande orologio UTC, ora locale con offset a passi di 30 minuti (es. UTC+5:30), timer QSO e promemoria ID ogni 10 minuti: *REMIND* mostra un avviso, *AUTO* trasmette `DE <nominativo>` quando non stai manipolando. |
+| **QSO Log** | Nominativo, banda, RST inviato/ricevuto e una nota, salvati in formato ADIF in `/qsolog.adi` sulla SD, importabili in qualsiasi programma di log. |
+
+Trainer e My Fist tengono disattivata l'uscita TX (My Fist ha un pulsante TX per esercitarsi in aria). Nominativo e offset UTC sono salvati in NVS (namespace `cydtools`).
 
 ---
 

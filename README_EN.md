@@ -32,7 +32,7 @@ Based on the original firmware by VK2IDL, extended and adapted for the CYD platf
 
 - WinKey WK3 via USB Serial (1200 baud)
 - K3NG ASCII command set via Serial and BLE Nordic UART
-- LVGL touchscreen UI (5 tabs)
+- LVGL touchscreen UI (5 tabs, including **Tools**: CW trainer, fist analyzer, station clock/ID, QSO log)
 - Keyer modes: Iambic A/B, Bug, Auto, Ultimatic
 - SD card playback with CSV logging
 - QRSS / HSCW / Beacon / Contest
@@ -41,6 +41,21 @@ Based on the original firmware by VK2IDL, extended and adapted for the CYD platf
 - Farnsworth, Prosign, DAH ratio, Spacing weight
 - K3NG memories A–Z (NVS)
 - 6 preset messages (NVS)
+
+---
+
+## Tools tab
+
+The former *Spare* tab is now **Tools**, with practice and station aids. They use the paddle decoder and sidetone already in the keyer; nothing extra is needed.
+
+| Tool | What it does |
+|------|--------------|
+| **Trainer** | The keyer plays a group, you key it back on the paddle and it scores you (*KEY IT*), or it plays and then shows the answer (*LISTEN*). Sets: **Koch** (adds the next character after 9 of the last 10 are right), random letters, callsigns, common CW words. A **Farnsworth** button (5–18 WPM effective) stretches the gaps while the trainer is open; your own Farnsworth setting is restored on exit. |
+| **My Fist** | Measures real key-down and gap times and shows your speed, letter and word spacing (in dit units, ideal 3 and 7) and a histogram. In MANUAL (straight key) mode it also checks dit/dah ratio and steadiness; in Iambic modes the keyer times the elements, so only the spacing is yours. |
+| **Clock / ID** | Large UTC clock, local time with 30-minute offset steps (e.g. UTC+5:30), QSO timer and a 10-minute ID reminder: *REMIND* shows an alert, *AUTO* sends `DE <call>` when you are not keying. |
+| **QSO Log** | Callsign, band, RST sent/received and a note, saved as ADIF to `/qsolog.adi` on the SD card for import into any logging program. |
+
+Trainer and My Fist keep the TX key line off (My Fist has a TX button if you want to practise on the air). The station callsign and UTC offset are stored in NVS (namespace `cydtools`).
 
 ---
 
