@@ -1038,6 +1038,7 @@ void touchCalSave(int xmin, int xmax, int ymin, int ymax) {
   p.putInt("y_min", ymin);
   p.putInt("y_max", ymax);
   p.putBool("calibrated", true);
+  p.putBool("edge_fix", true);  // values are true screen edges (see runTouchCalibration)
   p.end();
   Serial.printf("TouchCal saved: x=%d-%d y=%d-%d\n", xmin, xmax, ymin, ymax);
 }
@@ -1052,7 +1053,22 @@ bool touchCalLoad(int &xmin, int &xmax, int &ymin, int &ymax) {
     ymin = p.getInt("y_min", 387);
     ymax = p.getInt("y_max", 3763);
   }
+  bool edgeFixed = p.getBool("edge_fix", false);
   p.end();
+  if (ok && !edgeFixed) {
+    // Older calibrations stored the raw values at the crosses (20 px from the
+    // edges) as if they were the edges, stretching touches ~14% in X and ~20%
+    // in Y. Extrapolate them to the real edges once and save.
+    const int M = 20;
+    float rx = (float)(xmax - xmin) / (screenWidth - 2 * M);
+    float ry = (float)(ymax - ymin) / (screenHeight - 2 * M);
+    xmin = (int)(xmin - M * rx);
+    xmax = (int)(xmax + M * rx);
+    ymin = (int)(ymin - M * ry);
+    ymax = (int)(ymax + M * ry);
+    Serial.println("TouchCal: correcting stored calibration to screen edges");
+    touchCalSave(xmin, xmax, ymin, ymax);
+  }
   return ok;
 }
 
@@ -1167,11 +1183,21 @@ void runTouchCalibration() {
   int xmax = (rawX[1] + rawX[2]) / 2;  // media TR.x e BR.x
   int ymin = (rawY[0] + rawY[1]) / 2;  // media TL.y e TR.y
   int ymax = (rawY[2] + rawY[3]) / 2;  // media BR.y e BL.y
+  // The crosses are M px inside the edges: extrapolate to the real screen
+  // edges, because my_touchpad_read() maps min..max onto 0..W / 0..H.
+  {
+    float rx = (float)(xmax - xmin) / (W - 2 * M);
+    float ry = (float)(ymax - ymin) / (H - 2 * M);
+    xmin = (int)(xmin - M * rx);
+    xmax = (int)(xmax + M * rx);
+    ymin = (int)(ymin - M * ry);
+    ymax = (int)(ymax + M * ry);
+  }
 
   Serial.printf("TouchCal: calcolato x=%d-%d y=%d-%d\n", xmin, xmax, ymin, ymax);
 
   // Validazione range ragionevole
-  bool valid = (xmin > 100 && xmin < 1000) && (xmax > 3000 && xmax < 4095) && (ymin > 100 && ymin < 1000) && (ymax > 3000 && ymax < 4095) && (xmax - xmin > 2000) && (ymax - ymin > 2000);
+  bool valid = (xmin > -200 && xmin < 1000) && (xmax > 3000 && xmax < 4400) && (ymin > -200 && ymin < 1000) && (ymax > 3000 && ymax < 4400) && (xmax - xmin > 2000) && (ymax - ymin > 2000);
 
   if (!valid) {
     Serial.println("TouchCal: valori fuori range - uso default");
