@@ -1,0 +1,37 @@
+{
+  "version": "7.8.0",
+  "hardware": "ESP32-2432S028R (ESP32, 4 MB, ILI9341, XPT2046)",
+  "flash_mode": "dio",
+  "flash_freq_mhz": 40,
+  "parts": [
+    {
+      "path": "bootloader.bin",
+      "offset": "0x1000",
+      "bytes": 23552,
+      "sha256": "83e9239d016f18e0b90fb0cac8cbe91cd506fb14852e1b618bc2844579c2a993"
+    },
+    {
+      "path": "partitions.bin",
+      "offset": "0x8000",
+      "bytes": 3072,
+      "sha256": "aaae2888c5a6a348004b5b436f47abb25ae32e72d9003902955a998eda723edd"
+    },
+    {
+      "path": "boot_app0.bin",
+      "offset": "0xe000",
+      "bytes": 8192,
+      "sha256": "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
+    },
+    {
+      "path": "../IW1RMM_CW_Encoder_v7.8.0.ino.bin",
+      "offset": "0x10000",
+      "bytes": 1765056,
+      "sha256": "bd7ab03a185257b0f471939c09d915e6ecce398f42f99a6d87fb40f5d8757605"
+    }
+  ],
+  "merged": {
+    "bytes": 4194304,
+    "sha256": "ee5eac40a0e2cac2d19d586d5e3f5b86a1ad0acece0f520f2b7b3f00614b155e"
+  },
+  "source": "Original final build dated 2026-12-18; no new compilation; no physical first-install test."
+}

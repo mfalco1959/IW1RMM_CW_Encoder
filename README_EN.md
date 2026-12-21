@@ -15,6 +15,16 @@ Morse keyer for the ESP32-2432S028R (CYD), with ILI9341 320×240 resistive touch
 
 ## Installation and downloads
 
+### New CYD — first installation (no Arduino IDE)
+
+1. Connect an **ESP32-2432S028R (4 MB)** with a USB data cable, with the radio disconnected.
+2. Open **[Install v7.8.0 in the browser](https://mfalco1959.github.io/IW1RMM_CW_Encoder/install.html?lang=en)** in desktop Chrome or Edge, choose the serial port and confirm.
+3. Wait, restart and calibrate the touch screen; consult the manual.
+
+**Warning:** first installation erases internal flash and saved settings. To preserve them, use the update below. Alternative: [first-install ZIP](IW1RMM_CW_Encoder/releases/v7.8.0/first-install/IW1RMM_V780_FIRST_INSTALL.zip) containing a full image, Windows BAT and esptool instructions. Offline verification completed; physical first-install test pending.
+
+### Update and build from source
+
 - [v7.8.0 – ZIP](IW1RMM_CW_Encoder/releases/v7.8.0/IW1RMM_CW_Encoder_v7.8.0.zip)
 - [BIN v7.8.0](IW1RMM_CW_Encoder/releases/v7.8.0/IW1RMM_CW_Encoder_v7.8.0.ino.bin)
 - [BUILD_OK.json](IW1RMM_CW_Encoder/releases/v7.8.0/BUILD_OK.json) · [SHA-256](IW1RMM_CW_Encoder/releases/v7.8.0/BUILD_VERIFICATION.md)
@@ -23,7 +33,7 @@ The ZIP is the self-contained build folder: sketch, modified vendor libraries, c
 
 1. Install Arduino CLI (or Arduino IDE), ESP32 core **3.3.10**, XPT2046_Touchscreen 1.4 and DacESP32 2.1.2. The package includes the configured LVGL 8.4.0 O1, NimBLE-Arduino 2.6.0 and TFT_eSPI 2.5.43 libraries. Do not substitute stock libraries.
 2. Run `COMPILA_V780.bat` to rebuild if needed. Target: ESP32 Dev Module, 4 MB flash, DIO 40 MHz, Huge APP 3 MiB, no PSRAM.
-3. For an existing CYD with matching partitions, disconnect the radio and run `CARICA_V780.bat`: it verifies the manifest, application hash and partition table, then writes the application only. A new board or different partition scheme requires a separate procedure.
+3. For an existing CYD with matching partitions, disconnect the radio and run `CARICA_V780.bat`: it verifies the manifest, application hash and partition table, then writes the application only. A new board or different partition scheme requires the first-install procedure above (back up any existing data first).
 4. Consult the manual for setup and touch calibration.
 
 Repository source bytes match the package (the .ino retains the repository's original filename). Use the complete ZIP to reproduce the build; generic Arduino libraries alone are insufficient. The binary is the supplied final build, checked against its SHA-256 manifest; no new hardware test was conducted during publication.

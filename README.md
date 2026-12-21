@@ -15,6 +15,16 @@ Keyer Morse per ESP32-2432S028R (CYD), display ILI9341 320×240 e touch resistiv
 
 ## Installazione e download
 
+### CYD nuovo — prima installazione (senza Arduino IDE)
+
+1. Collega un **ESP32-2432S028R (4 MB)** con un cavo USB dati e scollega il ricetrasmettitore.
+2. Apri **[Installa v7.8.0 nel browser](https://mfalco1959.github.io/IW1RMM_CW_Encoder/install.html?lang=it)** in Chrome o Edge desktop, scegli la porta seriale e conferma.
+3. Attendi, riavvia e calibra il touch; consulta il manuale.
+
+**Attenzione:** la prima installazione cancella la flash interna e le impostazioni. Per preservarle, usa l'aggiornamento qui sotto. Alternativa: [pacchetto prima installazione ZIP](IW1RMM_CW_Encoder/releases/v7.8.0/first-install/IW1RMM_V780_FIRST_INSTALL.zip) con immagine completa, BAT Windows e istruzioni esptool. Verifiche offline completate; collaudo fisico ancora da effettuare.
+
+### Aggiornamento e compilazione
+
 - [v7.8.0 – ZIP](IW1RMM_CW_Encoder/releases/v7.8.0/IW1RMM_CW_Encoder_v7.8.0.zip)
 - [BIN v7.8.0](IW1RMM_CW_Encoder/releases/v7.8.0/IW1RMM_CW_Encoder_v7.8.0.ino.bin)
 - [BUILD_OK.json](IW1RMM_CW_Encoder/releases/v7.8.0/BUILD_OK.json) · [SHA-256](IW1RMM_CW_Encoder/releases/v7.8.0/BUILD_VERIFICATION.md)
@@ -23,7 +33,7 @@ Il pacchetto ZIP è la cartella di build autonoma: contiene lo sketch, le librer
 
 1. Preparare Arduino CLI (o Arduino IDE), core ESP32 **3.3.10**, XPT2046_Touchscreen 1.4 e DacESP32 2.1.2. Il pacchetto contiene LVGL 8.4.0 O1, NimBLE-Arduino 2.6.0 e TFT_eSPI 2.5.43 configurati. Non sostituirli con le versioni standard.
 2. Eseguire `COMPILA_V780.bat` per ricompilare, se necessario. Il target è ESP32 Dev Module, flash 4 MB, DIO 40 MHz, Huge APP 3 MiB, PSRAM disabilitata.
-3. Per aggiornare un CYD con la medesima tabella di partizioni, scollegare il ricetrasmettitore e usare `CARICA_V780.bat`, che verifica manifest/hash e partizioni, scrivendo solo l'applicativo. Per un CYD nuovo o con partizioni diverse seguire una procedura distinta.
+3. Per aggiornare un CYD con la medesima tabella di partizioni, scollegare il ricetrasmettitore e usare `CARICA_V780.bat`, che verifica manifest/hash e partizioni, scrivendo solo l'applicativo. Per un CYD nuovo o con partizioni diverse usare la prima installazione sopra (dopo aver salvato eventuali dati).
 4. Consultare il manuale per configurazione e calibrazione.
 
 Il sorgente del repository è identico a quello del pacchetto (il file .ino mantiene il nome storico del repository). Per ricostruire usare il ZIP completo; non è sufficiente un insieme generico di librerie Arduino. Il binario è quello fornito nella build finale, verificato con SHA-256; nessun nuovo collaudo hardware è stato svolto durante la pubblicazione.

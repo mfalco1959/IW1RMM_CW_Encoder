@@ -12,6 +12,10 @@ The supplied final build is included with its original manifest. Source and bina
 - External dependencies: Arduino CLI, XPT2046_Touchscreen 1.4, DacESP32 2.1.2, esptool 5.3.0.
 - FQBN: `esp32:esp32:esp32:UploadSpeed=921600,CPUFreq=240,FlashFreq=40,FlashMode=dio,FlashSize=4M,PartitionScheme=huge_app,DebugLevel=none,PSRAM=disabled,LoopCore=1,EventsCore=1,EraseFlash=none,JTAGAdapter=default,ZigbeeMode=default`
 
-The archive contains COMPILA_V780.bat, CARICA_V780.bat, vendor libraries and CYD configuration. The update script is for a CYD with matching partition table; it verifies the manifest and writes only the application. New devices require a separate installation procedure. Disconnect the radio during testing.
+The archive contains COMPILA_V780.bat, CARICA_V780.bat, vendor libraries and CYD configuration. The update script is for a CYD with matching partition table; it verifies the manifest and writes only the application. For new devices, see the [first-install package](first-install/IW1RMM_V780_FIRST_INSTALL.zip) and [browser installer](../../../install.html). Disconnect the radio during testing.
 
 The application and partition binary hashes were checked against BUILD_OK.json. The older build hash printed in the original build report has been superseded by this verified manifest. The final firmware was not flashed or hardware-tested as part of this publishing work. No build caches or earlier binaries are included.
+
+## First-install verification / Verifica prima installazione
+
+Original full 4 MB image and four corresponding segments recovered from the original final build. Each segment was compared byte for byte with the merged image at its original flash offset; reconstruction (including erased padding) matched the full image exactly. Application and partitions match the published BUILD_OK.json. See [SHA-256 and layout](first-install/SHA256.json). This is an offline verification, not a physical CYD installation test.
