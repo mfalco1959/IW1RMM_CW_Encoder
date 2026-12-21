@@ -10,7 +10,9 @@
 /*====================
    MEMORY SETTINGS
  *====================*/
-#define LV_MEM_SIZE (48 * 1024U)  // 64KB for 5 tabs + buttons + labels
+#define LV_MEM_CUSTOM 0
+#define LV_MEM_SIZE (64 * 1024U)  // TLSF compile-time upper bound
+#define CW_LVGL_O1_POOL 1
 
 /*====================
    HAL SETTINGS

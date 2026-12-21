@@ -1,205 +1,83 @@
-# IW1RMM CW Encoder
-Live demo:  
-https://mfalco1959.github.io/IW1RMM_CW_Encoder/
-**Firmware v7.2.1 — IW1RMM (Mauri)**
+# IW1RMM CW Encoder — v7.8.0
 
-Morse code keyer WinKey WK3-compliant per ESP32-2432S028R (CYD), con display ILI9341 320×240 touchscreen.
-Basato sul firmware originale di VK2IDL, esteso e adattato per il CYD.
+[English README](README_EN.md) · [Sito e guida visiva bilingue](https://mfalco1959.github.io/IW1RMM_CW_Encoder/)
 
----
+Keyer Morse per ESP32-2432S028R (CYD), display ILI9341 320×240 e touch resistivo, derivato dal firmware VK2IDL.
+
+## Novità
+
+- CW Trainer: ascolto, COPY, esercizi, feedback di manipolazione, progressione Koch e dizionari IT/EN.
+- QSO LOGGER su CYD e WEB: archivi ADIF su SD, creazione, apertura, inserimento, controllo duplicati e import/export.
+- Wi-Fi STA, tre profili, scansione, TCP K3NG e WEB CONTROL per inviare CW, gestire macro e file SD.
+- BLE Nordic UART (NimBLE-Arduino, dispositivo CW_Encoder) tramite Serial Bluetooth Terminal; Wi-Fi e BLE non simultanei.
+- UTC, NTP, ora locale e RTC DS3231 opzionale.
+- Manipolazione Iambic A/B, Manual, Auto, macro, QRSS, HSCW, beacon, contest, Farnsworth, calibrazione touch, memorie K3NG, seriale USB K3NG e sottoinsieme WinKey.
+
+## Installazione e download
+
+- [v7.8.0 – ZIP](IW1RMM_CW_Encoder/releases/v7.8.0/IW1RMM_CW_Encoder_v7.8.0.zip)
+- [BIN v7.8.0](IW1RMM_CW_Encoder/releases/v7.8.0/IW1RMM_CW_Encoder_v7.8.0.ino.bin)
+- [BUILD_OK.json](IW1RMM_CW_Encoder/releases/v7.8.0/BUILD_OK.json) · [SHA-256](IW1RMM_CW_Encoder/releases/v7.8.0/BUILD_VERIFICATION.md)
+
+Il pacchetto ZIP è la cartella di build autonoma: contiene lo sketch, le librerie vendor modificate, la configurazione, gli script Windows e il binario finale verificato con il relativo manifest. Estrarlo in una cartella separata.
+
+1. Preparare Arduino CLI (o Arduino IDE), core ESP32 **3.3.10**, XPT2046_Touchscreen 1.4 e DacESP32 2.1.2. Il pacchetto contiene LVGL 8.4.0 O1, NimBLE-Arduino 2.6.0 e TFT_eSPI 2.5.43 configurati. Non sostituirli con le versioni standard.
+2. Eseguire `COMPILA_V780.bat` per ricompilare, se necessario. Il target è ESP32 Dev Module, flash 4 MB, DIO 40 MHz, Huge APP 3 MiB, PSRAM disabilitata.
+3. Per aggiornare un CYD con la medesima tabella di partizioni, scollegare il ricetrasmettitore e usare `CARICA_V780.bat`, che verifica manifest/hash e partizioni, scrivendo solo l'applicativo. Per un CYD nuovo o con partizioni diverse seguire una procedura distinta.
+4. Consultare il manuale per configurazione e calibrazione.
+
+Il sorgente del repository è identico a quello del pacchetto (il file .ino mantiene il nome storico del repository). Per ricostruire usare il ZIP completo; non è sufficiente un insieme generico di librerie Arduino. Il binario è quello fornito nella build finale, verificato con SHA-256; nessun nuovo collaudo hardware è stato svolto durante la pubblicazione.
+
+## Documentazione
+
+| 🇮🇹 Italiano | 🇬🇧 English |
+|---|---|
+| [Manuale utente v7.8.0](IW1RMM_CW_Encoder/docs/IW1RMM_v780_Manuale_Utente_IT.pdf) | [User manual v7.8.0](IW1RMM_CW_Encoder/docs/IW1RMM_v780_User_Manual_EN.pdf) |
+| [Analisi routine v7.8.0](IW1RMM_CW_Encoder/docs/IW1RMM_v780_Analisi_Routine_SW_IT.pdf) | [Routine analysis v7.8.0](IW1RMM_CW_Encoder/docs/IW1RMM_v780_Software_Routine_Analysis_EN.pdf) |
+| [Guida RTC DS3231 (v7.2.1)](IW1RMM_CW_Encoder/docs/RTC_DS3231_INSTALLAZIONE.md) | [RTC DS3231 guide (v7.2.1)](IW1RMM_CW_Encoder/docs/RTC_DS3231_INSTALLATION_EN.md) |
+| [Manuale storico](IW1RMM_CW_Encoder/docs/CYD_Device_e_Funzioni_CW_Encoder_v714_IT.pdf) | [Legacy user guide](IW1RMM_CW_Encoder/docs/CYD_Device_and_Functions_CW_Encoder_EN.pdf) |
+| [Analisi storica v7.1.4](IW1RMM_CW_Encoder/docs/IW1RMM_v714_Analisi_Routine_SW_IT.pdf) | [Legacy routine analysis v7.1.4](IW1RMM_CW_Encoder/docs/IW1RMM_v714_Software_Routine_Analysis_EN.pdf) |
+
+## Interfaccia e schermate
+
+![Morse 1](IW1RMM_CW_Encoder/images/v7.8.0/PRINCIPALI/MORSE1.png) ![CW Trainer](IW1RMM_CW_Encoder/images/v7.8.0/TRAINER/TRAINER_RANDOM.png) ![QSO Logger](IW1RMM_CW_Encoder/images/v7.8.0/LOGGER/QSO_ENTRY.png)
+
+![WEB CONTROL](IW1RMM_CW_Encoder/images/v7.8.0/WEB/WEB_HOME.png)
+
+[Indice completo delle 55 viste CYD e 6 WEB](IW1RMM_CW_Encoder/images/v7.8.0/INDICE_SCHERMATE.md). Immagini illustrative con dati dimostrativi, non fotografie o risultati di collaudo hardware.
 
 ## Hardware
 
-### Schema elettrico
+![Circuito originale](IW1RMM_CW_Encoder/images/schematic.jpg)
+![Cablaggio paddle e tasto](IW1RMM_CW_Encoder/images/hardware_connections.jpg)
+![Foto cablaggio interno](IW1RMM_CW_Encoder/images/internal_wiring.jpg)
 
-![Schema elettrico del CW Keyer](IW1RMM_CW_Encoder/images/schematic.jpg)
+| Function / Funzione | GPIO |
+|---|---|
+| CW KEY | 27 |
+| DAC sidetone | 26 |
+| DIT | 35 |
+| DAH | 22 |
+| TFT ILI9341 | MOSI 13, MISO 12, SCLK 14, CS 15, DC 2, BL 21 |
+| Touch XPT2046 | MOSI 32, MISO 39, CLK 25, CS 33, IRQ 36 |
+| SD | MOSI 23, MISO 19, SCK 18, CS 5 |
+| DS3231 (optional / opzionale) | SDA 16, SCL 17 |
 
-### Collegamento paddle e tasto verticale
+### Modifica RTC v7.2.1
+Modulo DS3231SN opzionale, GPIO16/17. Per il CYD documentato rimuovere **R16 e R20**, lasciare il LED RGB in sede e seguire lo schema. Verificare revisione della scheda e livelli/tensioni prima di alimentare; la batteria di backup è necessaria per mantenere l'orario a dispositivo spento.
 
-![Collegamento plug tasto verticale e paddle — transistor 2N2222 TO-92 e TO-18](IW1RMM_CW_Encoder/images/hardware_connections.jpg)
+![Installazione originale DS3231](IW1RMM_CW_Encoder/docs/images/RTC_DS3231_CYD_collegamenti.png)
 
-### Vista interna dei collegamenti
+### Bluetooth
+Utilizzare [Serial Bluetooth Terminal](https://play.google.com/store/apps/details?id=de.kai_morich.serial_bluetooth_terminal), attivare BLE e collegarsi a **CW_Encoder** con NUS. L'immagine storica dello smartphone resta a titolo illustrativo sulla homepage.
 
-![Vista interna dei collegamenti](IW1RMM_CW_Encoder/images/internal_wiring.jpg)
+### Case CYD2USB
+[Pacchetto delle quattro parti e assieme](IW1RMM_CW_Encoder/hardware/CYD2USB/CASE_CYD2USB_COMPLETO_5_5mm.zip). Apertura comune micro-USB/USB-C, scritta CW Encoder da 5,5 mm incisa 0,4 mm. Geometria STL verificata; montaggio reale e tolleranze USB da collaudare. I quattro STL originali restano in [hardware](IW1RMM_CW_Encoder/hardware/).
 
-### Vista d'insieme
+![Assieme esploso](IW1RMM_CW_Encoder/hardware/CYD2USB/anteprime/ESPLOSO.png)
 
-![Il CYD nel case con il paddle collegato](IW1RMM_CW_Encoder/images/device_overview.jpg)
+## Crediti e licenza
+VK2IDL (original firmware), IW1RMM/Mauri (CYD adaptation and development), K3NG, K1EL, LVGL, Brian Lough and the CYD community. [GNU GPL v3](LICENSE). [Trainer word-list attribution (CC BY-SA 4.0)](IW1RMM_CW_Encoder/TRAINER_WORDS_LICENSE.md).
 
----
 
-## Funzionalità
-
-- WinKey WK3 via USB Serial (1200 baud)
-- K3NG ASCII command set via Serial e BLE Nordic UART
-- LVGL touchscreen UI (5 tab)
-- Modalità keyer: Iambic A/B, Bug, Auto, Ultimatic
-- SD card playback con logging CSV
-- QRSS / HSCW / Beacon / Contest
-- Calibrazione touch interattiva a 4 punti
-- Orologio con offset GMT e RTC hardware DS3231SN miniaturizzato (v7.2.1), con sincronizzazione all’avvio e mantenimento dell’ora durante lo spegnimento se il modulo dispone di alimentazione di backup
-- Farnsworth, Prosign, DAH ratio, Spacing weight
-- Memorie K3NG A–Z (NVS)
-- Messaggi preimpostati (6 slot, NVS)
-
----
-
-## RTC DS3231SN — modifica hardware v7.2.1
-
-La versione 7.2.1 integra il piccolo modulo RTC DS3231SN (circa 10 × 10 mm) sulla scheda ESP32 CYD. Il firmware usa il bus I²C a 100 kHz, legge l'ora dal DS3231 all'avvio e permette lettura e impostazione mediante il comando `\Z` tramite seriale e BLE.
-
-**Modifica del CYD documentata per la scheda utilizzata nel progetto:** rimuovere le resistenze **R16 e R20**; **lasciare montato il LED RGB**. Fissare il modulo sul retro del CYD e realizzare i quattro collegamenti secondo il disegno di montaggio:
-
-| RTC | CYD | Segnale |
-|-----|-----|---------|
-| + (VCC) | Alimentazione compatibile con il modulo e la logica a 3,3 V | Positivo |
-| − (GND) | GND | Massa |
-| DATA (SDA) | GPIO16 | Dati I²C |
-| CLOCK (SCL) | GPIO17 | Clock I²C |
-
-![Disegno modifica CYD per RTC](IW1RMM_CW_Encoder/docs/images/RTC_DS3231_CYD_collegamenti.png)
-
-**[Guida completa al montaggio RTC — Italiano](IW1RMM_CW_Encoder/docs/RTC_DS3231_INSTALLAZIONE.md)** · [English installation guide](IW1RMM_CW_Encoder/docs/RTC_DS3231_INSTALLATION_EN.md)
-
-> Prima di alimentare, verificare la piedinatura e la tensione ammessa dallo specifico modulo RTC e l'assenza di cortocircuiti. L'autonomia a dispositivo spento richiede una batteria o altra alimentazione di backup effettivamente presente e funzionante.
-
----
-
-## Interfaccia — Screenshots
-
-### Tab Morse 1
-
-![Schermata Tab Morse 1](IW1RMM_CW_Encoder/images/tab_morse1.jpg)
-
-### Keyboard — long press
-
-![Schermata Keyboard — long press sui tasti CQ, NAME ecc.](IW1RMM_CW_Encoder/images/tab_keyboard.jpg)
-
-### Tab Morse 2
-
-![Schermata Tab Morse 2](IW1RMM_CW_Encoder/images/tab_morse2.jpg)
-
-### Tab SD
-
-![Schermata Tab SD](IW1RMM_CW_Encoder/images/tab_sd.jpg)
-
-### Tab Settings — stato di default
-
-![Schermata Tab Settings — stato di default](IW1RMM_CW_Encoder/images/tab_settings.jpg)
-
-### Tab Settings — con i tasti attivi
-
-![Schermata Tab Settings — con i tasti attivi](IW1RMM_CW_Encoder/images/tab_settings_active.jpg)
-
----
-
-## BLE
-
-Il firmware espone un servizio Nordic UART (NUS) con nome **VK2IDL_Morse**.  
-Supporta lo stesso set di comandi K3NG disponibile via Serial.
-
-### Comandi K3NG via BLE — screenshot smartphone
-
-![Screenshot smartphone — comandi K3NG via BLE](IW1RMM_CW_Encoder/images/ble_smartphone.jpg)
-
----
-
-## Pinout ESP32-2432S028R (CYD)
-
-| GPIO | Funzione | Note |
-|------|----------|-------|
-| 27 | KEY / PTT output | Uscita keyer |
-| 26 | Sidetone DAC | Audio 300–1200 Hz |
-| 22 | DIT input | Paddle |
-| 21 | DAH input | Paddle |
-| 5 | SD_CS | SPI SD card |
-| 23 | SD_MOSI | SPI SD card |
-| 19 | SD_MISO | SPI SD card |
-| 18 | SD_SCK | SPI SD card |
-| 2 | TFT_RS | Display ILI9341 |
-| 15 | TFT_CS | Display ILI9341 |
-| 4 | XPT2046 CS | Touch |
-| 36 | XPT2046 IRQ | Touch interrupt |
-
----
-
-## Dipendenze (librerie Arduino)
-
-| Libreria | Versione | Autore |
-|----------|----------|--------|
-| lvgl | **8.4.0** | LVGL |
-| TFT_eSPI | **2.5.43** | Bodmer |
-| XPT2046_Touchscreen | **1.4** | Paul Stoffregen |
-| DacESP32 | **2.1.2** | Thomas Jentzsch |
-| Preferences (NVS) | built-in | Espressif |
-| BLE (BLEDevice/BLEServer/BLEUtils/BLE2902) | built-in | Espressif |
-
-> ⚠️ Testato con ESP32 Arduino Core **3.x**. Le librerie BLE e DacESP32 richiedono Core 3.x — non usare la versione 2.x.
-
----
-
-## Installazione
-
-1. Clona il repository
-```bash
-git clone https://github.com/mfalco1959/IW1RMM_CW_Encoder.git
-```
-2. Copia `IW1RMM_CW_Encoder/include/lv_conf.h` nella cartella dello sketch (stessa directory di `IW1RMM_CW_Encoder.ino`)
-3. Configura `User_Setup.h` di TFT_eSPI (vedi `IW1RMM_CW_Encoder/docs/User_Setup_example.h`)
-4. Compila con Arduino IDE — board: **ESP32 Dev Module**  
-   In **Tools**, imposta:
-   - Flash Mode: **DIO**
-   - Flash Frequency: **40MHz**
-   - Partition Scheme: **Huge APP (3MB No OTA/1MB SPIFFS)**
-   - Upload Speed: **115200**
-5. Upload via Arduino IDE — il firmware è di grandi dimensioni, **l'upload richiederà alcuni minuti**.
-
-> ⚠️ **DIO + 40MHz sono obbligatori.** Le schede CYD usano spesso il chip flash ZBIT ZB25VQ32, sensibile a impostazioni QIO o 80MHz — l'uso di QIO o 80MHz può causare errori di upload o boot loop.
-
-> 💡 **Velocità di upload:** 115200 baud è il valore sicuro e raccomandato. Se si prevede di fare pochi upload è possibile provare a incrementare la velocità (es. 460800 o 921600) per ridurre i tempi, ma la stabilità dipende dal cavo USB e dal driver del PC.
-
----
-
-## Comandi K3NG principali
-
-| Comando | Funzione |
-|---------|----------|
-| `\Snn` | Imposta velocità (WPM) |
-| `\Fnnnn` | Imposta frequenza sidetone (Hz) |
-| `\Ln` | Imposta livello volume (0–4) |
-| `\R nnn` | DAH ratio × 100 (es. \R300 = 3.0) |
-| `\W nnn` | Spacing weight × 100 (es. \W100 = 1.0) |
-| `\Y nn` | Farnsworth WPM (0 = disabilita) |
-| `\Q n` | QRSS (0/3/6/10/30 secondi per dit) |
-| `\T` | TUNE — portante continua |
-| `\J` | Reset calibrazione touch |
-| `\Z` | Legge data e ora dal DS3231 hardware |
-| `\Z GGMMAAAAHHMMSS` | Imposta data e ora (anche sul DS3231 se rilevato) |
-| `\G ±n` | Offset GMT |
-| `\PA testo` | Salva memoria K3NG (A–Z) |
-| `\MA` | Invia memoria K3NG A |
-| `\P` | Lista tutte le memorie |
-| `\?` | Help completo |
-
----
-
-## Versione
-
-| Versione | Data | Note |
-|----------|------|------|
-| v7.2.1 | 2026-11 | Integrazione dell’RTC hardware DS3231SN (GPIO16/17), sincronizzazione all’avvio, lettura e scrittura con `\Z`; documentazione della modifica al CYD. |
-| v7.1.5 | 2026-03 | Ottimizzazione dei commenti e riduzione delle righe di codice; ritocchi ai testi. |
-| v7.1.4 | 2026-03 | Calibrazione touch e ampliamento dei comandi K3NG. |
-
----
-
-## Crediti
-
-- Firmware originale: **VK2IDL**
-- Modifiche, estensioni e adattamento CYD: **IW1RMM (Mauri)**, 2025–2026
-
----
-
-## Licenza
-
-GPL v3 — vedi file `LICENSE`
+73 de Mauri · IW1RMM

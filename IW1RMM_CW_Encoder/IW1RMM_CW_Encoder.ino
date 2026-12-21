@@ -1,6 +1,6 @@
 /*
  * IW1RMM CW Morse Encoder - LVGL Edition
- * Version: Version: 7.2.1  (sketch file: _721) - RTC clock hardware soldered on CYD 
+ * Version: v7.8.0 — WEB CONTROL e QSO logger
  * Hardware: ESP32 CYD (ESP32-2432S028R)
  * Display: ILI9341 320x240 with XPT2046 Touch
  *
@@ -15,16 +15,60 @@
 #include <XPT2046_Touchscreen.h>
 #include <Preferences.h>
 #include "DacESP32.h"
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
-#include <BLE2902.h>
+#include <NimBLEDevice.h>
+#include <CwNimBLETrace.h>
+#include <clk_ctrl_os.h>
+#include <esp_heap_caps.h>
+#include <esp_bt.h>
+#include <esp32-hal-bt.h>
+
+static_assert(CONFIG_BT_NIMBLE_MAX_CONNECTIONS == 1, "Use the documented NimBLE build flags");
+static_assert(!MYNEWT_VAL(BLE_ROLE_CENTRAL) && !MYNEWT_VAL(BLE_ROLE_OBSERVER),
+              "CW Encoder requires only the BLE peripheral and broadcaster roles");
 #include "esp_bt.h"
 #include "nvs_flash.h"
 #include <Wire.h>
+#include <atomic>
+#include "WifiSta.h"
+#include "TcpK3ng.h"
+#include "WebControl.h"
+#include "WebManage.h"
+#include "QsoLocal.h"
+#include "Trainer.h"
+#include "MorseSpacing.h"
+#include "Storage760.h"
+#include "ClockSettings.h"
+#include "ClockTime.h"
+#include <fcntl.h>
+#include <unistd.h>
+#include "RadioMode.h"
+#include "TouchCalibration.h"
+#include <esp_attr.h>
+#include <esp_system.h>
+
+#ifndef WIFI_PREP_DIAGNOSTICS
+#define WIFI_PREP_DIAGNOSTICS 0
+#endif
+
+#if WIFI_PREP_DIAGNOSTICS
+#include <esp_heap_caps.h>
+#include <esp_system.h>
+
+static std::atomic<uint32_t> diagDisplayDrops{0};
+static std::atomic<uint32_t> diagBleDrops{0};
+static std::atomic<uint32_t> diagAllocFailures{0};
+static std::atomic<uint32_t> diagBleStack{0};
+
+static void onAllocationFailure(size_t, uint32_t, const char *) {
+  if (!xPortInIsrContext()) diagAllocFailures.fetch_add(1, std::memory_order_relaxed);
+}
+#endif
 //RTC
 #define DS3231_I2C_ADDRESS 0x68
 bool rtcHardwareFound = false;
+static std::atomic<bool> rtcValid{false};
+static SemaphoreHandle_t rtcMutex = nullptr;
+const char *clockRtcStatus() { return !rtcHardwareFound ? "Absent" : rtcValid.load() ? "OK" : "Invalid"; }
 
 
 // =================================================================
@@ -87,8 +131,18 @@ DacESP32 dac1(GPIO_NUM_26);
 // ============================================================================
 const int screenWidth = 320;
 const int screenHeight = 240;
-const String VERSION = "v7.2.1";
+const String VERSION = "v7.8.0";
 const String TITLE = "IW1RMM CW ENCODER";
+RTC_NOINIT_ATTR static uint32_t radioBootValue;
+RTC_NOINIT_ATTR static uint32_t radioBootInverse;
+RTC_NOINIT_ATTR static time_t radioBootEpoch;
+static RadioBoot nextRadio = RadioBoot::Off;
+static bool restartRadioRequested = false;
+static std::atomic<bool> morseBufferBusy{false};
+static std::atomic<bool> cwOutputActive{false};
+static std::atomic<bool> touchCalRequested{false};
+static std::atomic<bool> touchCalActive{false};
+static std::atomic<bool> touchCalCancelled{false};
 const int MIN_WPM = 5;
 const int MAX_WPM = 100;
 const int MIN_FREQ = 300;
@@ -113,7 +167,8 @@ typedef enum {
   DISP_KEYER_LABEL,  // payload: i32 (0=KEYER/yellow, 1=BUFFER/green)
   DISP_TUNE,         // payload: u8 (0=off, 1=on)
   DISP_BEACON,       // payload: u8 (0=off, 1=on)
-  DISP_FARNSWORTH,   // payload: i32 (WPM se >0=ON, 0=OFF)
+  DISP_FARNSWORTH,   // Aggiorna il pulsante dallo stato corrente
+  DISP_QRSS,         // Aggiorna il pulsante dallo stato corrente
 } DisplayMsgType;
 
 typedef struct {
@@ -126,13 +181,31 @@ typedef struct {
 } DisplayMsg;
 
 static QueueHandle_t displayQueue = NULL;
+static bool appReady = false;
+static constexpr uint32_t REFRESH_QRSS = 1u;
+static constexpr uint32_t REFRESH_FARNSWORTH = 2u;
+static std::atomic<uint32_t> displayRefreshPending{0};
+
+static inline void enqueueDisplay(const DisplayMsg &message);
+
+static inline void enqueueDisplay(const DisplayMsg &message) {
+  if (xQueueSend(displayQueue, &message, 0) == pdPASS) return;
+
+  // Conserva l'aggiornamento dei due pulsanti anche a coda piena.
+  if (message.type == DISP_QRSS) displayRefreshPending.fetch_or(REFRESH_QRSS);
+  if (message.type == DISP_FARNSWORTH) displayRefreshPending.fetch_or(REFRESH_FARNSWORTH);
+#if WIFI_PREP_DIAGNOSTICS
+  diagDisplayDrops.fetch_add(1, std::memory_order_relaxed);
+#endif
+}
 
 // Helper: post dal morseTask senza bloccare
 inline void postDisplay(DisplayMsgType t, int32_t val = 0) {
+  if (t == DISP_TX_LED) cwOutputActive.store(val != 0, std::memory_order_relaxed);
   DisplayMsg m;
   m.type = t;
   m.payload.i32 = val;
-  xQueueSend(displayQueue, &m, 0);  // non-blocking: se piena, scarta
+  enqueueDisplay(m);
 }
 inline void postDisplayChar(char c) {
   // Espandi prosign e caratteri speciali in etichette leggibili <XX>
@@ -152,13 +225,13 @@ inline void postDisplayChar(char c) {
       DisplayMsg m;
       m.type = DISP_TX_BAR;
       m.payload.ch = *p;
-      xQueueSend(displayQueue, &m, 0);
+      enqueueDisplay(m);
     }
   } else {
     DisplayMsg m;
     m.type = DISP_TX_BAR;
     m.payload.ch = c;
-    xQueueSend(displayQueue, &m, 0);
+    enqueueDisplay(m);
   }
 }
 
@@ -166,6 +239,43 @@ inline void postDisplayChar(char c) {
 // MUTEX per variabili condivise
 // ============================================================================
 static SemaphoreHandle_t xMutex = NULL;
+static SemaphoreHandle_t sdMutex = NULL;
+static std::atomic<bool> adminSdBusy{false};
+static std::atomic<bool> macroSaveBusy{false};
+static std::atomic<unsigned> callInput{0};
+static std::atomic<unsigned> callMode{0};  // 0 CW, 1 CALL, 2 attesa rilascio del paddle
+static portMUX_TYPE rfLock = portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<bool> txEnabled{true};
+static bool trainerSerialBusy = false;  // protetto da rfLock
+
+// Un'operazione SD completa resta serializzata anche in caso di return anticipato.
+class SdLock {
+ public:
+  explicit SdLock(bool wait = true) : held(sdMutex && xSemaphoreTake(sdMutex, (!wait || adminSdBusy) ? 0 : portMAX_DELAY) == pdTRUE) {}
+  ~SdLock() { if (held) xSemaphoreGive(sdMutex); }
+  explicit operator bool() const { return held; }
+
+  SdLock(const SdLock &) = delete;
+  SdLock &operator=(const SdLock &) = delete;
+
+ private:
+  bool held;
+};
+
+static void setRfHigh() {
+  portENTER_CRITICAL(&rfLock);
+  if (txEnabled.load(std::memory_order_relaxed) && !callMode.load(std::memory_order_relaxed) && !Trainer::active()) digitalWrite(MORSE_OUT, HIGH);
+  portEXIT_CRITICAL(&rfLock);
+}
+
+static bool toggleTxEnabled() {
+  portENTER_CRITICAL(&rfLock);
+  const bool enabled = !txEnabled.load(std::memory_order_relaxed);
+  txEnabled.store(enabled, std::memory_order_relaxed);
+  if (!enabled) digitalWrite(MORSE_OUT, LOW);
+  portEXIT_CRITICAL(&rfLock);
+  return enabled;
+}
 
 #define LOCK() xSemaphoreTake(xMutex, portMAX_DELAY)
 #define UNLOCK() xSemaphoreGive(xMutex)
@@ -181,7 +291,7 @@ Preferences preferences;
 int touch_x_min, touch_x_max, touch_y_min, touch_y_max;
 
 static lv_disp_draw_buf_t draw_buf;
-static lv_color_t buf[screenWidth * 10];
+constexpr size_t tftDrawPixels = screenWidth * 10;
 
 // Morse parameters (accesso con LOCK se scritti da UI task)
 int wpm = 20;
@@ -189,13 +299,44 @@ int audioTone = 600;
 int volumeLevel = 2;
 dac_cosine_atten_t toneVol = toneVol2;
 bool isMuted = false;
+static std::atomic<bool> winkeyMode{false};  // Serial binaria in modalita WinKey
+static std::atomic<bool> volumeDirty{false};
+static int savedVolume = 2;
+
+static void applyVolume(int level) {
+  static constexpr dac_cosine_atten_t attenuation[] = {toneVol1, toneVol1, toneVol2, toneVol3, toneVol4};
+  volumeLevel = constrain(level, 0, 4);
+  isMuted = volumeLevel == 0;
+  toneVol = attenuation[volumeLevel];
+}
+
+static void changeVolume(int level) {
+  if (level != volumeLevel) {
+    applyVolume(level);
+    volumeDirty = true;
+  }
+}
+
+// Un solo writer NVS dal loop, senza tenere il mutex CW durante il commit.
+static void persistVolume() {
+  if (!volumeDirty.exchange(false)) return;
+  LOCK();
+  const int level = volumeLevel;
+  UNLOCK();
+  if (level == savedVolume) return;
+  Preferences nvs;
+  if (nvs.begin("cyd-morse", false) && nvs.putInt(PREF_VOL, level) == sizeof(int32_t)) {
+    savedVolume = level;
+  } else {
+    if (!winkeyMode) Serial.println("VOL: NVS save failed");
+  }
+}
 
 float dahRatio = 3.0f;
 float spacing_Weight = 1.0f;
 bool paddleReversed = false;
 int beaconIntervalSec = 60;
 int contestCounter = 1;
-long gmtOffsetHours = 0;  //
 
 float ditLength = 60.0f;
 float dahLength = 180.0f;
@@ -207,12 +348,6 @@ float wordSpace_ = 420.0f;
 bool farnsworthEnabled = false;  // On/Off
 int farnsworthWPM = 12;          // Effective WPM (spacing più lento)
 int tempFarnsworthWPM = 12;      // ← AGGIUNGI QUESTA RIGA (valore temporaneo nel popup)
-
-// SD Card Logging e // VARIABILI GLOBALI HSCW
-bool sdLoggingEnabled = false;      // On/Off
-File logFile;                       // File handle
-String logFileName = "";            // Nome file corrente
-unsigned long systemStartTime = 0;  // millis() all'avvio (per uptime)
 
 // HSCW popup slider
 int tempHscwWPM = 60;              // Valore temporaneo slider
@@ -373,6 +508,16 @@ static const int mySetSize = sizeof(mySet);
 
 // Stato morse (condivisi - usa LOCK)
 String buffer = "";
+static constexpr size_t TCP_MORSE_LIMIT = 1024;
+static String tcpMorse;
+static uint32_t tcpMorseOwner = 0;  // protetto da xMutex
+static std::atomic<uint32_t> tcpTuneOwner{0};
+static std::atomic<uint32_t> tcpEchoOwner{0};
+static std::atomic<uint32_t> tcpCancelSequence{0};
+// Usati solo da morseTask, durante l'emissione di un carattere TCP.
+static uint32_t morseTcpSession = 0;
+static uint32_t morseTcpSequence = 0;
+static bool morseTcpInterrupted = false;
 bool isTuneMode = false;
 bool isTxActive = false;
 bool stopRequested = false;
@@ -426,19 +571,33 @@ enum QrssMode {
   QRSS_30 = 30   // 30 secondi per dit
 };
 // QRSS (Slow Speed CW)
-QrssMode qrssMode = QRSS_OFF;  // Modalità QRSS corrente
+std::atomic<QrssMode> qrssMode{QRSS_OFF};  // Modalità QRSS corrente
 float qrssDitMs = 1000.0f;     // Durata dit in ms (calcolato da qrssMode)
 
 // BLE (Bluetooth Low Energy)
-bool bleEnabled = false;
-bool bleClientConnected = false;
-volatile bool bleUiUpdatePending = false;
-volatile bool bleLogEnabledPending = false;
-volatile bool bleLogDisabledPending = false;
-BLEServer *bleServer = NULL;
-BLECharacteristic *bleTxCharacteristic = NULL;
-BLECharacteristic *bleRxCharacteristic = NULL;
-String bleRxBuffer = "";
+std::atomic<bool> bleEnabled{false};
+std::atomic<bool> bleClientConnected{false};
+std::atomic<bool> bleUiUpdatePending{false};
+static std::atomic<bool> bleReadvertise{false};
+static NimBLECharacteristic *bleTxCharacteristic = nullptr;
+static std::atomic<uint16_t> bleNotifyPeer{BLE_HS_CONN_HANDLE_NONE};
+// Un solo produttore GATT e un solo consumatore (serialTask).
+// L'ultimo slot resta disponibile per il marcatore di annullamento della riga.
+static constexpr size_t BLE_RX_CAPACITY = 1024;
+static constexpr uint8_t BLE_RX_ABORT = 0;
+static constexpr size_t BLE_LINE_MAX = 1024;
+static QueueHandle_t bleRxQueue = NULL;
+static char *bleRxLine = nullptr;
+
+static bool isBleLineEnd(uint8_t c) {
+  return c == '\n' || c == '\r';
+}
+
+static void recordBleDrop() {
+#if WIFI_PREP_DIAGNOSTICS
+  diagBleDrops.fetch_add(1, std::memory_order_relaxed);
+#endif
+}
 
 // Messaggi predefiniti
 String cqMessage = "CQ CQ DE IW1RMM IW1RMM K";
@@ -447,7 +606,9 @@ String antRigMessage = "RIG IC7300 ANT DIPOLE K";
 String qthMessage = "QTH MILAN MILAN K";
 String rstMessage = "UR 599 599 K";
 String testMessage = "TEST DE IW1RMM K";
-String macroMessage = "";
+String macroMessage;
+bool macroCustomized = false;
+std::atomic<bool> sdTxtListDirty{false};
 // K3NG memories A-ZwinkeyModecheckSerialWinkey()
 #define NUM_MEM 26
 String k3ngMem[NUM_MEM];  // k3ngMem[0]=A ... k3ngMem[25]=Z
@@ -455,7 +616,7 @@ String k3ngMem[NUM_MEM];  // k3ngMem[0]=A ... k3ngMem[25]=Z
 // ============================================================================
 // WINKEY WK3 PROTOCOL - variabili globali
 // ============================================================================
-bool winkeyMode = false;             // true=Winkey, false=K3NG
+
 bool winkeyHostOpen = false;         // Winkey handshake completato
 uint8_t winkeyVersion = 0x23;        // Version byte WK2 (0x23 = rev 2.3)
 uint8_t winkeyModeReg = 0x00;        // Mode register (Iambic B = 0x00 per spec WK3)
@@ -481,7 +642,6 @@ uint8_t wkPinCfg = 0x05;  // 0x09 PinConfig default (PTT+Sidetone enable)
 // ============================================================================
 // NUOVI FLAG v71
 // ============================================================================
-bool txEnabled = true;     // \X — TX key output enable/disable
 bool echoEnabled = false;  // \E — Echo paddle chars to Serial/BLE
 
 // Winkey buffer (per gestire messaggi parziali)
@@ -516,13 +676,12 @@ TaskHandle_t serialTaskHandle = NULL;
 // ============================================================================
 // LVGL OBJECTS
 // ============================================================================
-lv_obj_t *tabview, *tabMorse1, *tabMorse2, *tabSD, *tabSettings, *tabSpare;
+lv_obj_t *tabview, *tabMorse1, *tabMorse2, *tabSD, *tabSettings, *tabNet;
 lv_obj_t *labelTxLed;
 lv_obj_t *labelLog1, *labelLog2, *labelTx;
 lv_obj_t *btnCQ, *btnName, *btnAntRig, *btnClear;
 lv_obj_t *btnProtocol = NULL;    // K3NG/Winkey toggle (tab Settings)
 lv_obj_t *btnFarnsworth = NULL;  // Farnsworth toggle (tab Settings)
-lv_obj_t *btnSdLog = NULL;       // SD Logging toggle (tab Settings)
 lv_obj_t *btnQrss = NULL;        // QRSS toggle (tab Settings)
 lv_obj_t *btnBle = NULL;         // BLE toggle (tab Settings)
 lv_obj_t *btnQth, *btnRst, *btnTest, *btnKeyerMode;
@@ -568,10 +727,10 @@ int volumeUiLevel(int v) {
 // ============================================================================
 // FUNCTION PROTOTYPES
 // ============================================================================
-void setupPins();
+bool setupPins();
 void setupTouch();
-void setupLVGL();
-void setupTasks();
+void setupLVGL(lv_color_t *drawPixels);
+bool setupTasks();
 void setupTimer();
 void loadPreferences();
 void savePreferences();
@@ -584,7 +743,7 @@ void createUI();
 void createTabMorse1();
 void createTabMorse2();
 void createTabSD();
-void sdScanFiles(String targetFile = "");
+bool sdScanFiles();
 void sdLoadFile(String filename);
 void sdOpenFilePopup();
 void sdCloseFilePopup();
@@ -594,7 +753,6 @@ void sdUpdateWpmLabel();
 void sdUpdateButtons();
 void sdPlayerTask();  // chiamata da loop() - invia char al buffer Morse
 void createTabSettings();
-void createTabSpare();
 void createLogAreas(lv_obj_t *);
 void createCommonControls(lv_obj_t *, lv_obj_t **, lv_obj_t **, lv_obj_t **, lv_obj_t **, lv_obj_t **);
 
@@ -629,19 +787,18 @@ void showPopupFarnsworth();
 void onFarnsworthMinus(lv_event_t *);
 void onFarnsworthPlus(lv_event_t *);
 void onFarnsworthSave(lv_event_t *);
-void onSdLogToggle(lv_event_t *);
-void sdLogInit();
-String getUptimeString();
 void showPopupHscw(int currentWPM);
 void onHscwSliderChange(lv_event_t *);
 void onHscwSave(lv_event_t *);
 void onHscwCancel(lv_event_t *);
 void onQrssToggle(lv_event_t *);
 void updateQrssButton();
+void updateFarnsworthButton();
+static bool farnsworthActive();
 const char *getQrssModeString(QrssMode mode);
+static void applyQrssMode(QrssMode mode);
 void onBleToggle(lv_event_t *);
 void bleInit();
-void bleStop();
 void updateBleButton();
 void checkSerialBle();
 void bleSend(const String &data);
@@ -713,13 +870,37 @@ String getModeName();
 int calculateDitDuration();
 
 // ============================================================================
-// TIMER-BASED NON-BLOCKING DELAY (chiamato SOLO da morseTask / Core 1)
+// TIMER-BASED NON-BLOCKING DELAY (chiamato da morseTask / Core 0)
 // [FIX-2] sostituisce delay() con busy-wait sul tick HW a 1 kHz
 // ============================================================================
+static bool paddleIdle() {
+  return digitalRead(PADDLE_DIT) == HIGH && digitalRead(PADDLE_DAH) == HIGH;
+}
+
+static uint32_t remoteSessionFor(uint32_t owner) {
+  return owner & WebControl::SessionBit ? WebControl::session() : TcpK3ng::session();
+}
+
+static bool tcpElementAllowed() {
+  if (morseTcpInterrupted || remoteSessionFor(morseTcpSession) != morseTcpSession ||
+      tcpCancelSequence.load() != morseTcpSequence || !paddleIdle()) {
+    morseTcpInterrupted = true;
+    return false;
+  }
+  return true;
+}
+
 static inline void morseDelay(uint32_t ms) {
   if (ms == 0) return;
   uint32_t target = morseTimerTick + ms;
+  if (morseTcpSession) {
+    while ((int32_t)(target - morseTimerTick) > 0 && tcpElementAllowed()) {
+      vTaskDelay(1 / portTICK_PERIOD_MS);
+    }
+    return;
+  }
   while ((int32_t)(target - morseTimerTick) > 0) {
+    if (Trainer::phase() == Trainer::Phase::Stopping) return;
     vTaskDelay(1 / portTICK_PERIOD_MS);  // cede CPU ogni 1ms, non spreca Core 0
   }
 }
@@ -728,27 +909,45 @@ static inline void morseDelay(uint32_t ms) {
 // ============================================================================
 
 // Callback connessione/disconnessione client
-class MyServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer *pServer) {
+class MyServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *, NimBLEConnInfo &) override {
     bleClientConnected = true;
     bleUiUpdatePending = true;
-    Serial.println("BLE: Client connected");
+    if (!winkeyMode) Serial.println("BLE: Client connected");
   }
-  void onDisconnect(BLEServer *pServer) {
+  void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override {
+    bleNotifyPeer = BLE_HS_CONN_HANDLE_NONE;
     bleClientConnected = false;
     bleUiUpdatePending = true;
-    if (bleEnabled) {
-      delay(2000);
-      BLEDevice::startAdvertising();
-    }
+    if (bleEnabled) bleReadvertise = true;
   }
 };
 
-class MyCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *pCharacteristic) {
-    String rxValue = pCharacteristic->getValue().c_str();
-    for (int i = 0; i < rxValue.length(); i++) {
-      bleRxBuffer += rxValue[i];
+class BleTxCallbacks : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic *, NimBLEConnInfo &peer, uint16_t flags) override {
+    bleNotifyPeer = (flags & 1) ? peer.getConnHandle() : BLE_HS_CONN_HANDLE_NONE;
+  }
+};
+
+class MyCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *pCharacteristic, NimBLEConnInfo &) override {
+    static bool discardLine = false;
+    if (Trainer::active()) return;
+    const auto &value = pCharacteristic->getValue<const NimBLEAttValue &>();
+    const uint8_t *data = value.data();
+    const size_t length = value.size();
+    for (size_t i = 0; i < length && data[i] != 0; ++i) {
+      const uint8_t c = data[i];
+      if (!discardLine) {
+        if (uxQueueSpacesAvailable(bleRxQueue) > 1) {
+          xQueueSend(bleRxQueue, &c, 0);
+          continue;
+        }
+        // Se la coda e gia piena, termina con un marcatore precedente.
+        xQueueSend(bleRxQueue, &BLE_RX_ABORT, 0);
+        recordBleDrop();
+      }
+      discardLine = !isBleLineEnd(c);
     }
   }
 };
@@ -764,57 +963,152 @@ uint8_t bcdToDec(uint8_t val) {
   return ((val / 16 * 10) + (val % 16));
 }
 
-// SCRITTURA SUL DS3231
-bool ds3231Write(int dd, int mo, int yy, int hh, int mi, int ss) {
-  Wire.beginTransmission(DS3231_I2C_ADDRESS);
-  Wire.write(0x00);                 // Registro 0x00: Secondi
-  Wire.write(decToBcd(ss) & 0x7F);  // Forces bit 7 to 0 (abilita subito il conteggio dei secondi)
-  Wire.write(decToBcd(mi));
-  Wire.write(decToBcd(hh) & 0x3F);  // Formato 24 ore (bit 6 = 0)
-  Wire.write(0x01);                 // Day of week (dummy 1)
-  Wire.write(decToBcd(dd));
-  Wire.write(decToBcd(mo));
-  Wire.write(decToBcd(yy >= 2000 ? yy - 2000 : yy));
-  if (Wire.endTransmission() != 0) return false;
-
-  // Azzeriamo anche l'Oscillator Stop Flag (OSF) nel registro Status (0x0F)
-  // per assicurarci che l'RTC non rimanga congelato o in stato di allarme.
+// DS3231 stores UTC. Serialize all I2C register transactions.
+class RtcLock {
+ public:
+  RtcLock() : held(rtcMutex && xSemaphoreTake(rtcMutex, pdMS_TO_TICKS(350)) == pdTRUE) {}
+  ~RtcLock() { if (held) xSemaphoreGive(rtcMutex); }
+  bool held;
+};
+static int rtcReadStatus() {
   Wire.beginTransmission(DS3231_I2C_ADDRESS);
   Wire.write(0x0F);
-  Wire.write(0x00);  // Resetta tutti i flag di errore/stop dell'oscillatore
-  return (Wire.endTransmission() == 0);
+  if (Wire.endTransmission() || Wire.requestFrom(DS3231_I2C_ADDRESS, 1) != 1) return -1;
+  return Wire.read();
 }
-
-// LETTURA DAL DS3231
-bool ds3231Read(int &dd, int &mo, int &yy, int &hh, int &mi, int &ss) {
+bool ds3231Write(int dd, int mo, int yy, int hh, int mi, int ss) {
+  int64_t epoch;
+  if (!ClockTime::epoch(yy, mo, dd, hh, mi, ss, epoch)) return false;
+  RtcLock lock;
+  if (!lock.held) return false;
+  rtcValid.store(false);
   Wire.beginTransmission(DS3231_I2C_ADDRESS);
   Wire.write(0x00);
-  if (Wire.endTransmission() != 0) return false;
-
-  if (Wire.requestFrom(DS3231_I2C_ADDRESS, 7) != 7) return false;
-
-  ss = bcdToDec(Wire.read() & 0x7F);  // Maschera bit dei secondi
-  mi = bcdToDec(Wire.read() & 0x7F);  // Maschera bit dei minuti
-  hh = bcdToDec(Wire.read() & 0x3F);  // Maschera 24 ore
-  Wire.read();                        // Salta Day of week
-  dd = bcdToDec(Wire.read() & 0x3F);
-  mo = bcdToDec(Wire.read() & 0x1F);  // Maschera mese (senza il bit del secolo)
-  yy = 2000 + bcdToDec(Wire.read());
-  return true;
+  Wire.write(decToBcd(ss));
+  Wire.write(decToBcd(mi));
+  Wire.write(decToBcd(hh));
+  Wire.write(uint8_t((epoch / 86400 + 4) % 7 + 1));
+  Wire.write(decToBcd(dd));
+  Wire.write(decToBcd(mo));
+  Wire.write(decToBcd(yy - 2000));
+  if (Wire.endTransmission()) return false;
+  const int status = rtcReadStatus();
+  if (status < 0) return false;
+  Wire.beginTransmission(DS3231_I2C_ADDRESS);
+  Wire.write(0x0F);
+  Wire.write(uint8_t(status & 0x7F));
+  bool ok = Wire.endTransmission() == 0;
+  rtcValid.store(ok);
+  return ok;
 }
-
-
+bool ds3231Read(int &dd, int &mo, int &yy, int &hh, int &mi, int &ss) {
+  RtcLock lock;
+  if (!lock.held) return false;
+  rtcValid.store(false);
+  const int status = rtcReadStatus();
+  if (status < 0 || (status & 0x80)) return false;
+  Wire.beginTransmission(DS3231_I2C_ADDRESS);
+  Wire.write(0x00);
+  if (Wire.endTransmission() || Wire.requestFrom(DS3231_I2C_ADDRESS, 7) != 7) return false;
+  uint8_t sec = Wire.read() & 0x7F, min = Wire.read() & 0x7F, hour = Wire.read();
+  Wire.read();
+  uint8_t day = Wire.read() & 0x3F, month = Wire.read(), year = Wire.read();
+  auto validBcd = [](uint8_t v) { return (v & 15) <= 9 && (v >> 4) <= 9; };
+  if ((month & 0x80) || !validBcd(sec) || !validBcd(min) || !validBcd(day) ||
+      !validBcd(month & 0x1F) || !validBcd(year) || !validBcd(hour & ((hour & 0x40) ? 0x1F : 0x3F))) return false;
+  ss = bcdToDec(sec); mi = bcdToDec(min);
+  if (hour & 0x40) {
+    int h12 = bcdToDec(hour & 0x1F);
+    if (h12 < 1 || h12 > 12) return false;
+    hh = h12 % 12 + ((hour & 0x20) ? 12 : 0);
+  } else hh = bcdToDec(hour & 0x3F);
+  dd = bcdToDec(day); mo = bcdToDec(month & 0x1F); yy = 2000 + bcdToDec(year);
+  int64_t epoch;
+  const bool valid = ClockTime::epoch(yy, mo, dd, hh, mi, ss, epoch);
+  rtcValid.store(valid);
+  return valid;
+}
 
 // ============================================================================
 // SETUP
 // ============================================================================
+static const char *radioBootName(RadioBoot mode) {
+  switch (mode) {
+    case RadioBoot::Off: return "OFF";
+    case RadioBoot::Wifi: return "WIFI";
+    case RadioBoot::Ble: return "BLE";
+    case RadioBoot::Scan: return "SCAN";
+  }
+  return "?";
+}
+
+static bool reportO1Memory(const char *phase) {
+  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  const bool valid = lv_mem_test() == LV_RES_OK;
+  lv_mem_monitor_t pool{};
+  lv_mem_monitor(&pool);
+  Serial.printf("[O1] %s reset=%d pool=%u free=%u largest=%u frag=%u%% check=%s heap=%u block=%u\n",
+      phase, int(esp_reset_reason()), unsigned(pool.total_size), unsigned(pool.free_size), unsigned(pool.free_biggest_size),
+      unsigned(pool.frag_pct), valid ? "OK" : "ERROR",
+      unsigned(heap_caps_get_free_size(caps)), unsigned(heap_caps_get_largest_free_block(caps)));
+  return valid;
+}
+
 void setup() {
+  pinMode(MORSE_OUT, OUTPUT);
+  digitalWrite(MORSE_OUT, LOW);
+  const bool softwareReset = esp_reset_reason() == ESP_RST_SW;
+  const RadioBoot bootRadio = decodeRadioBoot(radioBootValue, radioBootInverse, softwareReset);
+  const bool radioReset = softwareReset && radioBootInverse == ~radioBootValue &&
+      radioBootValue == radioBootToken(bootRadio);
+  const time_t savedEpoch = radioReset ? radioBootEpoch : 0;
+  radioBootValue = radioBootInverse = 0;
   Serial1.end();  //
   Serial.begin(115200);
+  constexpr uint32_t tftCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+  constexpr size_t tftBytes = tftDrawPixels * sizeof(lv_color_t);
+  const unsigned tftHeapBefore = heap_caps_get_free_size(tftCaps);
+  auto *drawPixels = static_cast<lv_color_t *>(heap_caps_malloc(tftBytes, tftCaps));
+  if (!drawPixels) {
+    pinMode(MORSE_OUT, OUTPUT);
+    digitalWrite(MORSE_OUT, LOW);
+    Serial.printf("INIT ERROR: TFT DMA %u B, KEY OFF\n", unsigned(tftBytes));
+    return;
+  }
+  Serial.printf("[TFT] DMA %u B heap=%u->%u\n", unsigned(tftBytes), tftHeapBefore,
+      unsigned(heap_caps_get_free_size(tftCaps)));
+  constexpr uint32_t poolCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  constexpr size_t poolSizes[] = {64 * 1024, 56 * 1024, 48 * 1024};
+  const unsigned poolFreeBefore = heap_caps_get_free_size(poolCaps);
+  const unsigned poolBlockBefore = heap_caps_get_largest_free_block(poolCaps);
+  size_t poolBytes = 0;
+  for (const size_t bytes : poolSizes) {
+    void *memory = heap_caps_malloc(bytes, poolCaps);
+    if (memory && lv_mem_prepare_project_pool(memory, bytes)) {
+      poolBytes = bytes;
+      break;
+    }
+    heap_caps_free(memory);
+  }
+  if (!poolBytes) {
+    pinMode(MORSE_OUT, OUTPUT);
+    digitalWrite(MORSE_OUT, LOW);
+    heap_caps_free(drawPixels);
+    Serial.printf("INIT ERROR: LVGL pool, KEY OFF heap=%u block=%u\n",
+        poolFreeBefore, poolBlockBefore);
+    return;
+  }
+  Serial.printf("[O1] ALLOC pool=%u reset=%d heap=%u->%u block=%u->%u\n",
+      unsigned(poolBytes), int(esp_reset_reason()), poolFreeBefore,
+      unsigned(heap_caps_get_free_size(poolCaps)), poolBlockBefore,
+      unsigned(heap_caps_get_largest_free_block(poolCaps)));
+#if WIFI_PREP_DIAGNOSTICS
+  const esp_err_t allocHook = heap_caps_register_failed_alloc_callback(onAllocationFailure);
+  Serial.printf("[DIAG] reset=%d heap_hook=%d\n", (int)esp_reset_reason(), (int)allocHook);
+#endif
   //nvs_flash_erase(); // decommentare per clean NVS one shot
   //nvs_flash_init();// decommentare per clean NVS one shot
   //delay(500);// decommentare per clean NVS one shot
-  systemStartTime = millis();  // Marca tempo avvio per uptime
   delay(500);
   // SD PRIMA DI TUTTO - prima che tft.begin() occupi il bus
   pinMode(SD_CS, OUTPUT);
@@ -827,14 +1121,15 @@ void setup() {
     bleSend("SD Card OK\n");
   } else {
     sdAvailable = false;
-    Serial.println("SD Card non disponibile");
-    bleSend("SD Card non disponibile\n");
+    Serial.println("SD card unavailable");
+    bleSend("SD card unavailable\n");
   }
 
 
 
   // Test minimale del bus I2C per RTC
   Serial.println("[RTC] Avvio I2C su GPIO 16/17...");
+  rtcMutex = xSemaphoreCreateMutex();
   Wire.begin(16, 17);
   Wire.setClock(100000);
   Wire.setTimeOut(100);
@@ -848,24 +1143,19 @@ void setup() {
     int dd = 0, mo = 0, yy = 0, hh = 0, mi = 0, ss = 0;
     Serial.println("[RTC-BOOT] Tentativo di lettura orario dal DS3231...");
 
-    if (ds3231Read(dd, mo, yy, hh, mi, ss)) {
+    const bool rtcRead = ds3231Read(dd, mo, yy, hh, mi, ss);
+    if (esp_reset_reason() == ESP_RST_SW && time(nullptr) >= 1577836800) {
+      Serial.println("[RTC-BOOT] Orologio interno conservato");
+    } else if (rtcRead) {
       // Normalizzazione anno: garantisce che yy sia a 4 cifre (es. 2026)
       if (yy < 100) yy += 2000;
 
       Serial.printf("[RTC-BOOT-OK] Data letta: %02d/%02d/%04d %02d:%02d:%02d\n", dd, mo, yy, hh, mi, ss);
 
       // Aggiorna l'orologio interno dell'ESP32
-      struct tm t = { 0 };
-      t.tm_year = yy - 1900;  // Es: 2026 - 1900 = 126
-      t.tm_mon = mo - 1;      // 0 = Gennaio ... 11 = Dicembre
-      t.tm_mday = dd;
-      t.tm_hour = hh;
-      t.tm_min = mi;
-      t.tm_sec = ss;
-      t.tm_isdst = -1;
-
-      time_t epoch = mktime(&t);
-      if (epoch != -1) {
+      int64_t seconds;
+      if (ClockTime::epoch(yy, mo, dd, hh, mi, ss, seconds)) {
+        const time_t epoch = static_cast<time_t>(seconds);
         struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
         settimeofday(&tv, NULL);
         Serial.println("[RTC-BOOT-OK] Orologio di sistema sincronizzato con successo!");
@@ -879,6 +1169,10 @@ void setup() {
     rtcHardwareFound = false;
     Serial.println("[RTC-ERR] DS3231 non risponde o bus libero.");
   }
+  if (savedEpoch >= 1577836800 && time(nullptr) < 1577836800) {
+    const timeval tv{savedEpoch, 0};
+    settimeofday(&tv, nullptr);
+  }
 
 
   Serial.println("\n\n=================================");
@@ -890,33 +1184,38 @@ void setup() {
 
   // Crea mutex e queue PRIMA di qualsiasi task
   xMutex = xSemaphoreCreateMutex();
+  sdMutex = xSemaphoreCreateMutex();
   displayQueue = xQueueCreate(64, sizeof(DisplayMsg));
+  const bool resourcesReady = xMutex && sdMutex && displayQueue;
+#if WIFI_PREP_DIAGNOSTICS
+  Serial.printf("[DIAG] mutex_state=%d mutex_sd=%d queue_display=%d\n",
+                xMutex != NULL, sdMutex != NULL, displayQueue != NULL);
+#endif
+  if (!resourcesReady) {
+    pinMode(MORSE_OUT, OUTPUT);
+    digitalWrite(MORSE_OUT, LOW);
+    Serial.println("INIT ERROR: FreeRTOS resources");
+    return;
+  }
 
   Serial.println("Step 1: Preferences...");
   bleSend("Step 1: Preferences...\n");
 
   preferences.begin("cyd-morse", false);
   loadPreferences();
-  gmtOffsetHours = preferences.getLong("gmt_off", 1);  // Carica il GMT salvato, default 1
   preferences.end();
+  ClockSettings::load();
   Serial.println("Step 2: Pins...");
   bleSend("Step 2: Pins...\n");
-  setupPins();
+  if (!setupPins()) return;
 
   Serial.println("Step 3: LVGL...");
   bleSend("Step 3: LVGL...\n");
-  setupLVGL();
+  setupLVGL(drawPixels);
 
   Serial.println("Step 4: Touch...");
   bleSend("Step 4: Touch...\n");
   setupTouch();
-  {
-    Preferences p;
-    p.begin("touch_cal", true);
-    bool cal = p.getBool("calibrated", false);
-    p.end();
-    if (!cal) runTouchCalibration();
-  }
 
   Serial.println("Step 5: Timer...");
   bleSend("Step 5: Timer...\n");
@@ -934,13 +1233,27 @@ void setup() {
   labelLog1_t2 = NULL;
   labelLog2_t2 = NULL;
   labelTx_t2 = NULL;
+  wifiStaLoadCredentials();
   createUI();
+  if (!reportO1Memory("BOOT")) {
+    digitalWrite(MORSE_OUT, LOW);
+    return;
+  }
 
   // Ticker inizializzato: stringBuf_L3/L2/L1 vuote, label mostrano "Ready"
 
-  Serial.println("Step 7: Bluetooth & Tasks...");
-  bleSetup();
-  setupTasks();
+  Serial.println("Step 7: Tasks...");
+  if (!setupTasks()) return;
+  if (!winkeyMode) Serial.printf("[RADIO] boot=%s\n", radioBootName(bootRadio));
+  if (!winkeyMode) Serial.printf("[RTC-BOOT] epoch=%lld RTC=%s\n",
+      static_cast<long long>(time(nullptr)), rtcHardwareFound ? "presente" : "assente");
+  if (bootRadio == RadioBoot::Ble) bleSetup();
+  if (bootRadio == RadioBoot::Wifi || bootRadio == RadioBoot::Scan) {
+    const bool scan = bootRadio == RadioBoot::Scan;
+    if (scan) lv_tabview_set_act(tabview, 4, LV_ANIM_OFF);
+    if (radioAllowWifi(scan)) wifiStaResume(scan);
+  }
+  appReady = true;
 
   Serial.println("\n=== INIT COMPLETE ===\n");
   Serial.printf("FREE HEAP: %d bytes\n", ESP.getFreeHeap());
@@ -951,7 +1264,6 @@ void savePreferences() {
   preferences.begin("cyd-morse", false);
   preferences.putInt(PREF_WPM, wpm);
   preferences.putInt(PREF_FREQ, audioTone);
-  preferences.putInt(PREF_VOL, volumeLevel);
   preferences.putFloat(PREF_RATIO, dahRatio);
   preferences.putFloat(PREF_WEIGHT, spacing_Weight);
   preferences.putBool(PREF_PAD_REV, paddleReversed);
@@ -986,7 +1298,8 @@ void loadPreferences() {
   // Parametri tecnici
   wpm = preferences.getInt(PREF_WPM, 15);
   audioTone = preferences.getInt(PREF_FREQ, 700);
-  volumeLevel = preferences.getInt(PREF_VOL, 2);
+  applyVolume(preferences.getInt(PREF_VOL, 2));
+  savedVolume = volumeLevel;
   dahRatio = preferences.getFloat(PREF_RATIO, 3.0f);
   spacing_Weight = preferences.getFloat(PREF_WEIGHT, 1.0f);
   paddleReversed = preferences.getBool(PREF_PAD_REV, false);
@@ -995,6 +1308,8 @@ void loadPreferences() {
 
   // CARICAMENTO MESSAGGI (Fondamentale!)
   cqMessage = preferences.getString("msg0", "CQ CQ DE IW1RMM IW1RMM K");
+  macroCustomized = preferences.isKey("msg6");
+  if (macroCustomized) macroMessage = preferences.getString("msg6", "");
   nameMessage = preferences.getString("msg1", "NAME MAURI MAURI K");
   antRigMessage = preferences.getString("msg2", "ANT DIPOLE RIG FT817 BK");
   qthMessage = preferences.getString("msg3", "QTH GENOVA GENOVA BK");
@@ -1008,60 +1323,77 @@ void loadPreferences() {
   loadMemories();  // v71: carica memorie K3NG A-Z da NVS
 }
 
-void setupTasks() {
-  // morseTask su Core 0 separato da LVGL che gira nel loop() su Core 1
-  xTaskCreatePinnedToCore(morseTask, "MorseTask", 4096, NULL, 2, &morseTaskHandle, 0);  //era 8192
-  // serialTask su Core 0 priorit  bassa
-  xTaskCreatePinnedToCore(serialTask, "SerialTask", 4096, NULL, 1, &serialTaskHandle, 0);  //era 4096
-  // LVGL gira nel loop() Core 1 garantito da Arduino framework
+bool setupTasks() {
+  const BaseType_t morseResult = xTaskCreatePinnedToCore(morseTask, "MorseTask", 4096, NULL, 2, &morseTaskHandle, 0);
+  BaseType_t serialResult = pdFAIL;
+  if (morseResult == pdPASS) {
+    serialResult = xTaskCreatePinnedToCore(serialTask, "SerialTask", 4096, NULL, 1, &serialTaskHandle, 0);
+  }
+#if WIFI_PREP_DIAGNOSTICS
+  Serial.printf("[DIAG] task_morse=%ld task_serial=%ld\n", (long)morseResult, (long)serialResult);
+#endif
+  if (serialResult != pdPASS) {
+    if (morseResult == pdPASS) vTaskDelete(morseTaskHandle);
+    Serial.println("INIT ERROR: application tasks");
+    return false;
+  }
+  return true;
 }
 
-void setupPins() {
+bool setupPins() {
   pinMode(MORSE_OUT, OUTPUT);
   digitalWrite(MORSE_OUT, LOW);
   pinMode(PADDLE_DAH, INPUT_PULLUP);
   pinMode(PADDLE_DIT, INPUT);
+  // Keep the application reference until reboot. The DAC owns its separate references.
+  const bool rtcClockAcquired = periph_rtc_dig_clk8m_enable();
+  Serial.printf("[RTC-CLK] acquire=%d frequency_hz=%lu\n", int(rtcClockAcquired),
+                rtcClockAcquired ? (unsigned long)periph_rtc_dig_clk8m_get_freq() : 0UL);
+  if (!rtcClockAcquired) {
+    Serial.println("INIT ERROR: RTC clock for sidetone");
+    return false;
+  }
   dac1.outputCW(audioTone, toneVol);
   dac1.disable();
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
+  return true;
 }
 
 // ============================================================================
 // TOUCH CALIBRATION - namespace separato "touch_cal"
 // ============================================================================
-void touchCalSave(int xmin, int xmax, int ymin, int ymax) {
+bool touchCalSave(int xmin, int xmax, int ymin, int ymax) {
   Preferences p;
-  p.begin("touch_cal", false);
-  p.putInt("x_min", xmin);
-  p.putInt("x_max", xmax);
-  p.putInt("y_min", ymin);
-  p.putInt("y_max", ymax);
-  p.putBool("calibrated", true);
-  p.end();
-  Serial.printf("TouchCal saved: x=%d-%d y=%d-%d\n", xmin, xmax, ymin, ymax);
+  const TouchBounds bounds{xmin, xmax, ymin, ymax};
+  return p.begin("touch_cal", false) && p.putBytes("bounds", &bounds, sizeof(bounds)) == sizeof(bounds);
 }
 
 bool touchCalLoad(int &xmin, int &xmax, int &ymin, int &ymax) {
   Preferences p;
-  p.begin("touch_cal", true);  // read-only
-  bool ok = p.getBool("calibrated", false);
-  if (ok) {
-    xmin = p.getInt("x_min", 220);
-    xmax = p.getInt("x_max", 3730);
-    ymin = p.getInt("y_min", 387);
-    ymax = p.getInt("y_max", 3763);
+  if (!p.begin("touch_cal", true)) return false;
+  TouchBounds bounds{};
+  if (p.getBytesLength("bounds") != sizeof(bounds) ||
+      p.getBytes("bounds", &bounds, sizeof(bounds)) != sizeof(bounds) ||
+      !touchBoundsValid(bounds)) {
+    if (!p.getBool("calibrated", false)) return false;
+    bounds = {p.getInt("x_min", 220), p.getInt("x_max", 3730),
+              p.getInt("y_min", 387), p.getInt("y_max", 3763)};
+    if (!touchBoundsValid(bounds)) return false;
   }
-  p.end();
-  return ok;
+  xmin = bounds.xmin;
+  xmax = bounds.xmax;
+  ymin = bounds.ymin;
+  ymax = bounds.ymax;
+  return true;
 }
 
-void touchCalReset() {
-  Preferences p;
-  p.begin("touch_cal", false);
-  p.clear();  // cancella SOLO namespace "touch_cal"
-  p.end();
-  Serial.println("TouchCal: reset to uncalibrated");
+static bool calibrationCancelled() {
+  if (!appReady && Serial.available()) {
+    const int c = Serial.read();
+    if (c == 'R' || c == 'r') touchCalCancelled = true;
+  }
+  return touchCalCancelled;
 }
 
 // Disegna croce di calibrazione sul TFT raw
@@ -1077,21 +1409,14 @@ bool waitTouch(int &rawX, int &rawY) {
   unsigned long start = millis();
   // Aspetta prima che il dito sia sollevato
   while (touchscreen.tirqTouched() && touchscreen.touched()) {
-    if (millis() - start > 10000) return false;
+    if (calibrationCancelled() || millis() - start > 10000) return false;
     delay(10);
   }
   // Aspetta il tocco
   start = millis();
   while (true) {
     if (millis() - start > 10000) return false;
-    // Escape via seriale: invia 'R' per annullare
-    if (Serial.available()) {
-      char c = Serial.read();
-      if (c == 'R' || c == 'r') {
-        Serial.println("TouchCal: ANNULLATO via seriale");
-        return false;
-      }
-    }
+    if (calibrationCancelled()) return false;
     if (touchscreen.tirqTouched() && touchscreen.touched()) {
       TS_Point p = touchscreen.getPoint();
       rawX = p.x;
@@ -1104,15 +1429,15 @@ bool waitTouch(int &rawX, int &rawY) {
 }
 
 void runTouchCalibration() {
-  Serial.println("TouchCal: START - invia 'R' da Serial per annullare");
+  Serial.println("TouchCal: START - send 'R' over serial to cancel");
 
   tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_WHITE);
   tft.setTextDatum(MC_DATUM);
-  tft.drawString("CALIBRAZIONE TOUCH", 160, 20, 2);
-  tft.drawString("Tocca il centro di ogni croce", 160, 45, 2);
+  tft.drawString("TOUCH CALIBRATION", 160, 20, 2);
+  tft.drawString("Tap the center of each cross", 160, 45, 2);
   tft.setTextColor(TFT_YELLOW);
-  tft.drawString("(Serial 'R' per annullare)", 160, 65, 2);
+  tft.drawString("(Send 'R' to cancel)", 160, 65, 2);
 
   // Margine dai bordi
   const int M = 20;
@@ -1123,10 +1448,10 @@ void runTouchCalibration() {
   int px[4] = { M, W - M, W - M, M };
   int py[4] = { M, M, H - M, H - M };
   const char *labels[4] = {
-    "1/4: Alto-Sinistra",
-    "2/4: Alto-Destra",
-    "3/4: Basso-Destra",
-    "4/4: Basso-Sinistra"
+    "1/4: Top left",
+    "2/4: Top right",
+    "3/4: Bottom right",
+    "4/4: Bottom left"
   };
 
   int rawX[4], rawY[4];
@@ -1138,19 +1463,19 @@ void runTouchCalibration() {
     tft.drawString(labels[i], 160, 110, 2);
     drawCross(px[i], py[i], TFT_GREEN);
 
-    Serial.printf("TouchCal: punto %s\n", labels[i]);
+    Serial.printf("TouchCal: point %s\n", labels[i]);
 
     int rx, ry;
     if (!waitTouch(rx, ry)) {
-      // Annullato o timeout: usa valori hardcoded
-      Serial.println("TouchCal: ANNULLATO - uso valori default");
+      // Annullato o timeout: conserva la calibrazione corrente
+      Serial.println("TouchCal: cancelled - previous calibration kept");
       tft.fillScreen(TFT_BLACK);
       tft.setTextColor(TFT_YELLOW);
       tft.setTextDatum(MC_DATUM);
-      tft.drawString("Calibrazione annullata", 160, 110, 2);
-      tft.drawString("Uso valori default", 160, 135, 2);
+      tft.drawString("Calibration cancelled", 160, 110, 2);
+      tft.drawString("Previous calibration kept", 160, 135, 2);
       delay(2000);
-      return;  // setupTouch() usera' i valori hardcoded
+      return;
     }
 
     rawX[i] = rx;
@@ -1162,49 +1487,51 @@ void runTouchCalibration() {
     delay(400);
   }
 
-  // Calcola valori finali
-  int xmin = (rawX[0] + rawX[3]) / 2;  // media TL.x e BL.x
-  int xmax = (rawX[1] + rawX[2]) / 2;  // media TR.x e BR.x
-  int ymin = (rawY[0] + rawY[1]) / 2;  // media TL.y e TR.y
-  int ymax = (rawY[2] + rawY[3]) / 2;  // media BR.y e BL.y
-
-  Serial.printf("TouchCal: calcolato x=%d-%d y=%d-%d\n", xmin, xmax, ymin, ymax);
-
-  // Validazione range ragionevole
-  bool valid = (xmin > 100 && xmin < 1000) && (xmax > 3000 && xmax < 4095) && (ymin > 100 && ymin < 1000) && (ymax > 3000 && ymax < 4095) && (xmax - xmin > 2000) && (ymax - ymin > 2000);
-
-  if (!valid) {
-    Serial.println("TouchCal: valori fuori range - uso default");
+  TouchBounds bounds{};
+  if (!extrapolateTouch(rawX, rawY, W, H, M, bounds)) {
+    Serial.println("TouchCal: invalid bounds - previous calibration kept");
     tft.fillScreen(TFT_BLACK);
     tft.setTextColor(TFT_RED);
     tft.setTextDatum(MC_DATUM);
-    tft.drawString("Valori non validi!", 160, 100, 2);
-    tft.drawString("Uso valori default", 160, 125, 2);
+    tft.drawString("Invalid bounds", 160, 100, 2);
+    tft.drawString("Previous calibration kept", 160, 125, 2);
     tft.setTextColor(TFT_YELLOW);
-    tft.drawString("Ripeti con Calibra Touch", 160, 150, 2);
+    tft.drawString("Retry with Calibrate Touch", 160, 150, 2);
     delay(3000);
     return;
   }
+
+  const int xmin = bounds.xmin, xmax = bounds.xmax;
+  const int ymin = bounds.ymin, ymax = bounds.ymax;
+  Serial.printf("TouchCal: bounds x=%d-%d y=%d-%d\n", xmin, xmax, ymin, ymax);
 
   // Mostra risultato e chiede conferma (timeout 10s = conferma automatica)
   tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_GREEN);
   tft.setTextDatum(MC_DATUM);
-  tft.drawString("Calibrazione OK!", 160, 70, 2);
+  tft.drawString("Calibration OK", 160, 70, 2);
   tft.setTextColor(TFT_WHITE);
   tft.drawString("x_min: " + String(xmin), 160, 100, 2);
   tft.drawString("x_max: " + String(xmax), 160, 120, 2);
   tft.drawString("y_min: " + String(ymin), 160, 140, 2);
   tft.drawString("y_max: " + String(ymax), 160, 160, 2);
   tft.setTextColor(TFT_YELLOW);
-  tft.drawString("Tocca per confermare (10s auto)", 160, 195, 2);
+  tft.drawString("Tap to confirm (auto in 10s)", 160, 195, 2);
 
-  Serial.println("TouchCal: tocca per confermare o attendi 10s");
+  Serial.println("TouchCal: tap to confirm or wait 10s");
+
+  // Il tocco del quarto punto non vale come conferma.
+  const unsigned long releaseStart = millis();
+  while (touchscreen.tirqTouched() && touchscreen.touched()) {
+    if (calibrationCancelled() || millis() - releaseStart >= 10000) return;
+    delay(10);
+  }
 
   // Attende conferma tocco o timeout 10s
   unsigned long t = millis();
   bool confirmed = false;
   while (millis() - t < 10000) {
+    if (calibrationCancelled()) return;
     if (touchscreen.tirqTouched() && touchscreen.touched()) {
       confirmed = true;
       break;
@@ -1213,11 +1540,19 @@ void runTouchCalibration() {
   }
 
   if (confirmed || (millis() - t >= 10000)) {
-    touchCalSave(xmin, xmax, ymin, ymax);
+    if (calibrationCancelled()) return;
+    if (!touchCalSave(xmin, xmax, ymin, ymax)) {
+      Serial.println("TouchCal: NVS save failed");
+      tft.fillScreen(TFT_BLACK);
+      tft.setTextColor(TFT_RED);
+      tft.drawString("Save failed", 160, 120, 2);
+      delay(1500);
+      return;
+    }
     tft.fillScreen(TFT_BLACK);
     tft.setTextColor(TFT_GREEN);
     tft.setTextDatum(MC_DATUM);
-    tft.drawString("Salvato! Riavvio...", 160, 120, 2);
+    tft.drawString("Saved. Restarting...", 160, 120, 2);
     delay(1500);
     ESP.restart();
   }
@@ -1230,9 +1565,9 @@ void setupTouch() {
     touch_x_max = 3730;
     touch_y_min = 387;
     touch_y_max = 3763;
-    Serial.println("TouchCal: NVS non trovato, uso valori default");
+    Serial.println("TouchCal: no valid NVS calibration, using defaults");
   } else {
-    Serial.println("TouchCal: valori caricati da NVS");
+    Serial.println("TouchCal: bounds loaded from NVS");
   }
 
   // Init bus VSPI separato per touch (non condivide con TFT_eSPI)
@@ -1247,7 +1582,7 @@ void setupTouch() {
                 touch_x_min, touch_x_max, touch_y_min, touch_y_max);
 }
 
-void setupLVGL() {
+void setupLVGL(lv_color_t *drawPixels) {
   Serial.println("LVGL: lv_init...");
   bleSend("LVGL: lv_init...\n");
   lv_init();
@@ -1258,7 +1593,7 @@ void setupLVGL() {
   Serial.println("LVGL: tft.setRotation...");
   tft.setRotation(1);
   Serial.println("LVGL: lv_disp_draw_buf_init...");
-  lv_disp_draw_buf_init(&draw_buf, buf, NULL, screenWidth * 10);
+  lv_disp_draw_buf_init(&draw_buf, drawPixels, NULL, tftDrawPixels);
   Serial.println("LVGL: disp_drv...");
   static lv_disp_drv_t disp_drv;
   lv_disp_drv_init(&disp_drv);
@@ -1318,7 +1653,7 @@ void createUI() {
   tabMorse2 = lv_tabview_add_tab(tabview, "Morse 2");
   tabSD = lv_tabview_add_tab(tabview, "SD");
   tabSettings = lv_tabview_add_tab(tabview, "Settings");
-  tabSpare = lv_tabview_add_tab(tabview, "Spare");
+  tabNet = lv_tabview_add_tab(tabview, "NET");
   lv_obj_clear_flag(tabMorse1, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_clear_flag(tabMorse2, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_pad_all(tabMorse1, 0, 0);
@@ -1327,7 +1662,7 @@ void createUI() {
   createTabMorse2();
   createTabSD();
   createTabSettings();
-  createTabSpare();
+  wifiStaCreateNet(tabNet, TITLE.c_str(), VERSION.c_str());
 }
 
 void createCommonControls(lv_obj_t *parent,
@@ -1572,7 +1907,8 @@ void createTabMorse2() {
   lv_obj_t *lMa = lv_label_create(btnMacro);
   lv_label_set_text(lMa, "MACRO");
   lv_obj_center(lMa);
-  lv_obj_add_event_cb(btnMacro, onMacro, LV_EVENT_CLICKED, NULL);
+  lv_obj_add_event_cb(btnMacro, onMacro, LV_EVENT_PRESSED, NULL);
+  lv_obj_add_event_cb(btnMacro, onMacro, LV_EVENT_RELEASED, NULL);
 
   btnPadRev = lv_btn_create(tabMorse2);
   lv_obj_set_size(btnPadRev, 70, 28);
@@ -1692,7 +2028,7 @@ void createTabSD() {
 
   // Info file
   lv_obj_t *lblF = lv_label_create(tabSD);
-  lv_label_set_text(lblF, "Nessun file");
+  lv_label_set_text(lblF, "No file");
   lv_obj_set_pos(lblF, 4, 2);
   lv_obj_set_style_text_font(lblF, &lv_font_montserrat_12, 0);
   lv_obj_set_style_text_color(lblF, lv_color_hex(0xFFFF00), 0);
@@ -1817,13 +2153,15 @@ void createTabSD() {
   lv_obj_center(lPlay);
   lv_obj_add_event_cb(
     bPlay, [](lv_event_t *e) {
-      if (sdText.length() == 0 || sdState == SD_PLAYING) return;
+      LOCK();
+      if (adminSdBusy || callMode || sdText.length() == 0 || sdState == SD_PLAYING) { UNLOCK(); return; }
       if (sdState == SD_PAUSED) {
         sdState = SD_PLAYING;
       } else {
         sdCharIndex = 0;
         sdState = SD_PLAYING;
       }
+      UNLOCK();
       sdUpdateButtons();
     },
     LV_EVENT_CLICKED, NULL);
@@ -1876,6 +2214,8 @@ void createTabSD() {
     },
     LV_EVENT_CLICKED, NULL);
   btnSdStop = bStop;
+  QsoLocal::addButton(tabSD);
+  Trainer::addButton(tabSD);
 
   sdUpdateWpmLabel();
   sdUpdateInfoLabel();
@@ -1887,15 +2227,16 @@ void createTabSD() {
 // SD PLAYER - funzioni
 // ============================================================================
 // Scansione file .txt sulla SD
-// Se targetFile != "" legge anche il contenuto di quel file
-void sdScanFiles(String targetFile) {
-  sdFileCount = 0;
-  if (!sdAvailable) return;
+bool sdScanFiles() {
+  if (!sdAvailable) return false;
+  const SdLock lock(false);
+  if (!lock) return false;
   File root = SD.open("/");
   if (!root) {
     Serial.println("SD: impossibile aprire /");
-    return;
+    return false;
   }
+  sdFileCount = 0;
   File f = root.openNextFile();
   while (f && sdFileCount < SD_MAX_FILES) {
     if (!f.isDirectory()) {
@@ -1907,20 +2248,7 @@ void sdScanFiles(String targetFile) {
         String clean = rawName.startsWith("/") ? rawName.substring(1) : rawName;
         sdFileList[sdFileCount] = clean;
         sdFileCount++;
-        // Se questo e il file da caricare, leggilo ora mentre e ancora aperto
-        if (targetFile.length() > 0) {
-          String targetClean = targetFile.startsWith("/") ? targetFile.substring(1) : targetFile;
-          if (clean.equalsIgnoreCase(targetClean)) {
-            Serial.printf("Leggo [%s] direttamente\n", rawName.c_str());
-            sdText = "";
-            while (f.available()) {
-              char c = f.read();
-              if (c >= 32 && c <= 126) sdText += (char)toupper(c);
-              else if (c == '\n' || c == '\r') sdText += ' ';
-            }
-            Serial.printf("Letti %d chars\n", sdText.length());
-          }
-        }
+
       }
     }
     f.close();
@@ -1929,31 +2257,70 @@ void sdScanFiles(String targetFile) {
   if (f) f.close();
   root.close();
   Serial.printf("SD: trovati %d file\n", sdFileCount);
+  return true;
 }
 
-// Carica testo da file SD usa sdScanFiles per leggere il file
-// evita SD.open() diretto che fallisce dopo LVGL init su CYD
+void WebManage::txtListChanged() { sdTxtListDirty.store(true); }
+
+// Read only the selected TXT, preserving the proven root iteration path.
+static const char *sdReadSelected(const String &name) {
+  const SdLock lock(false);
+  if (!lock || adminSdBusy) return "SD busy; retry";
+  File root = SD.open("/");
+  if (!root) return "SD read failed";
+  const char *error = "File missing";
+  for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+    String raw = f.name();
+    if (raw.startsWith("/")) raw.remove(0, 1);
+    if (!f.isDirectory() && raw.equalsIgnoreCase(name)) {
+      const size_t size = f.size();
+      constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+      constexpr size_t reserve = 12 * 1024;
+      if (!size) error = "File empty";
+      else if (size > Storage760::MaxUpload) error = "TXT exceeds 64 KiB";
+      else if (heap_caps_get_free_size(caps) < size + 1 + reserve ||
+               heap_caps_get_largest_free_block(caps) < size + 1 ||
+               !sdText.reserve(size)) error = "Not enough RAM for TXT";
+      else {
+        error = nullptr;
+        bool space = true;
+        for (size_t i = 0; i < size; ++i) {
+          const int c = f.read();
+          if (c < 0) { error = "Incomplete TXT read"; break; }
+          const char ch = c == '\n' || c == '\r' ? ' ' :
+              c >= 32 && c <= 126 ? char(toupper(c)) : 0;
+          if (!ch || (ch == ' ' && space)) continue;
+          if (!sdText.concat(ch)) { error = "Not enough RAM for TXT"; break; }
+          space = ch == ' ';
+        }
+        sdText.trim();
+        if (!sdText.length() && !error) error = "No playable text";
+      }
+      f.close();
+      break;
+    }
+    f.close();
+  }
+  root.close();
+  return error;
+}
 void sdLoadFile(String filename) {
-  if (!sdAvailable) return;
-  String clean = filename.startsWith("/") ? filename.substring(1) : filename;
-  Serial.printf("sdLoadFile: [%s]\n", clean.c_str());
-
-  sdText = "";  // verra riempito da sdScanFiles se trova il file
-  sdScanFiles(clean);
-
-  if (sdText.length() == 0) {
-    Serial.println("FAIL: file non letto");
+  if (sdState != SD_IDLE) return;
+  const String clean = filename.startsWith("/") ? filename.substring(1) : filename;
+  sdText = String();
+  sdFileName = String();
+  sdCharIndex = 0;
+  const char *error = !sdAvailable ? "SD card unavailable" : sdReadSelected(clean);
+  if (error) {
+    sdText = String();
+    sdUpdateFileLabel();
+    sdUpdateButtons();
     for (int r = 0; r < 5; r++)
-      if (lblSdRow[r]) lv_label_set_text(lblSdRow[r], r == 0 ? "ERR: file vuoto o non trovato" : "");
+      if (lblSdRow[r]) lv_label_set_text(lblSdRow[r], r == 0 ? error : "");
+    Serial.printf("SD: %s\n", error);
     return;
   }
-
-  while (sdText.indexOf("  ") >= 0) sdText.replace("  ", " ");
-  sdText.trim();
   sdFileName = clean;
-  sdCharIndex = 0;
-  sdState = SD_IDLE;
-
   sdUpdateFileLabel();
   sdUpdateInfoLabel();
 
@@ -1984,6 +2351,11 @@ void sdLoadFile(String filename) {
 
 // Popup lista file
 void sdOpenFilePopup() {
+  if (sdPopup) return;
+  if (adminSdBusy || sdState != SD_IDLE) {
+    if (lblSdFile) lv_label_set_text(lblSdFile, adminSdBusy ? "SD busy" : "Stop playback first");
+    return;
+  }
   if (!sdAvailable) {
     // Popup errore SD
     lv_obj_t *pop = lv_obj_create(lv_scr_act());
@@ -1991,7 +2363,7 @@ void sdOpenFilePopup() {
     lv_obj_align(pop, LV_ALIGN_CENTER, 0, 0);
     lv_obj_set_style_bg_color(pop, lv_color_hex(0x1A0000), 0);
     lv_obj_t *lb = lv_label_create(pop);
-    lv_label_set_text(lb, "SD Card non disponibile");
+    lv_label_set_text(lb, "SD card unavailable");
     lv_obj_set_style_text_color(lb, lv_color_hex(0xFF4444), 0);
     lv_obj_center(lb);
     lv_obj_t *bc = lv_btn_create(pop);
@@ -2002,13 +2374,18 @@ void sdOpenFilePopup() {
     lv_obj_center(bl);
     lv_obj_add_event_cb(
       bc, [](lv_event_t *e) {
-        lv_obj_del(lv_obj_get_parent(lv_event_get_target(e)));
+        sdCloseFilePopup();
       },
       LV_EVENT_CLICKED, NULL);
     sdPopup = pop;
     return;
   }
-  if (sdFileCount == 0) sdScanFiles();
+  const bool changed = sdTxtListDirty.exchange(false);
+  if ((changed || sdFileCount == 0) && !sdScanFiles()) {
+    sdTxtListDirty.store(true);
+    if (lblSdFile) lv_label_set_text(lblSdFile, "SD busy or read failed");
+    return;
+  }
 
   // Popup fullscreen lista file
   lv_obj_t *pop = lv_obj_create(lv_scr_act());
@@ -2024,7 +2401,7 @@ void sdOpenFilePopup() {
 
   // Titolo
   lv_obj_t *lTitle = lv_label_create(pop);
-  lv_label_set_text(lTitle, "Seleziona file SD");
+  lv_label_set_text(lTitle, "Select SD file");
   lv_obj_set_style_text_color(lTitle, lv_color_hex(0xFFFF00), 0);
   lv_obj_set_style_text_font(lTitle, &lv_font_montserrat_12, 0);
   lv_obj_align(lTitle, LV_ALIGN_TOP_MID, 0, 2);
@@ -2044,7 +2421,7 @@ void sdOpenFilePopup() {
 
   if (sdFileCount == 0) {
     lv_obj_t *lNone = lv_label_create(listBg);
-    lv_label_set_text(lNone, "Nessun file .txt trovato");
+    lv_label_set_text(lNone, "No TXT files found");
     lv_obj_set_style_text_color(lNone, lv_color_hex(0x888888), 0);
   } else {
     for (int i = 0; i < sdFileCount; i++) {
@@ -2103,14 +2480,14 @@ void sdCloseFilePopup() {
 void sdUpdateFileLabel() {
   if (!lblSdFile) return;
   if (sdFileName.length() == 0) {
-    lv_label_set_text(lblSdFile, "Nessun file");
+    lv_label_set_text(lblSdFile, "No file");
     return;
   }
   String nm = sdFileName;
   if (nm.startsWith("/")) nm = nm.substring(1);
   if ((int)nm.length() > 20) nm = nm.substring(0, 17) + "...";
   char buf[64];
-  snprintf(buf, sizeof(buf), "%s  [%d car]", nm.c_str(), sdText.length());
+  snprintf(buf, sizeof(buf), "%s  [%u chars]", nm.c_str(), sdText.length());
   lv_label_set_text(lblSdFile, buf);
 }
 
@@ -2196,11 +2573,7 @@ void sdPlayerTask() {
 // ============================================================================
 
 void createTabSettings() {
-  // Header compatto
-  lv_obj_t *lT = lv_label_create(tabSettings);
-  lv_label_set_text(lT, "IW1RMM CW ENCODER");
-  lv_obj_set_pos(lT, 10, 5);
-  lv_obj_set_style_text_font(lT, &lv_font_montserrat_12, 0);
+  wifiStaCreateSettings(tabSettings);
 
   // Pulsante QRSS (in alto a destra, allineato con titolo)
   btnQrss = lv_btn_create(tabSettings);
@@ -2213,11 +2586,6 @@ void createTabSettings() {
   lv_obj_center(lQrss);
   lv_obj_add_event_cb(btnQrss, onQrssToggle, LV_EVENT_CLICKED, NULL);
 
-  lv_obj_t *lV = lv_label_create(tabSettings);
-  lv_label_set_text(lV, ("FW:" + VERSION + " - IW1RMM").c_str());
-  lv_obj_set_pos(lV, 10, 22);
-  lv_obj_set_style_text_font(lV, &lv_font_montserrat_10, 0);
-
   // Pulsante K3NG / Winkey toggle
   btnProtocol = lv_btn_create(tabSettings);
   lv_obj_set_size(btnProtocol, 140, 32);
@@ -2229,23 +2597,12 @@ void createTabSettings() {
   lv_obj_center(lProt);
   lv_obj_add_event_cb(btnProtocol, onProtocolToggle, LV_EVENT_CLICKED, NULL);
 
-  // Pulsante SD Logging (affianco a Farnsworth, sotto Protocol)
-  btnSdLog = lv_btn_create(tabSettings);
-  lv_obj_set_size(btnSdLog, 140, 32);
-  lv_obj_set_pos(btnSdLog, 160, 90);                               // stessa Y di Farnsworth
-  lv_obj_set_style_bg_color(btnSdLog, lv_color_hex(0x555555), 0);  // grigio = OFF
-  lv_obj_t *lLog = lv_label_create(btnSdLog);
-  lv_label_set_text(lLog, "SD LOG: OFF");
-  lv_obj_set_style_text_font(lLog, &lv_font_montserrat_12, 0);
-  lv_obj_center(lLog);
-  lv_obj_add_event_cb(btnSdLog, onSdLogToggle, LV_EVENT_CLICKED, NULL);
-
-  // Pulsante Calibra Touch (spostato sotto)
+  // Pulsante calibrazione touch
   lv_obj_t *btnCal = lv_btn_create(tabSettings);
   lv_obj_set_size(btnCal, 140, 32);
   lv_obj_set_pos(btnCal, 160, 50);  // Y=50
   lv_obj_t *lCal = lv_label_create(btnCal);
-  lv_label_set_text(lCal, "Calibra Touch");
+  lv_label_set_text(lCal, "Calibrate Touch");
   lv_obj_set_style_text_font(lCal, &lv_font_montserrat_12, 0);
   lv_obj_center(lCal);
   lv_obj_add_event_cb(btnCal, onRecalibrate, LV_EVENT_CLICKED, NULL);
@@ -2261,6 +2618,8 @@ void createTabSettings() {
   lv_obj_center(lFarn);
   lv_obj_add_event_cb(btnFarnsworth, onFarnsworthToggle, LV_EVENT_CLICKED, NULL);
 
+  ClockSettings::createButton(tabSettings);
+
   // --- OROLOGIO LVGL ---
   ui_LabelClock = lv_label_create(tabSettings);
   lv_obj_set_size(ui_LabelClock, 140, 32);  // Stessa dimensione di btnBle
@@ -2271,7 +2630,7 @@ void createTabSettings() {
   lv_obj_set_style_border_color(ui_LabelClock, lv_color_hex(0xFF0000), 0);  // Rosso = No Sincro
   lv_obj_set_style_radius(ui_LabelClock, 4, 0);
   lv_obj_set_style_text_align(ui_LabelClock, LV_TEXT_ALIGN_CENTER, 0);
-  lv_label_set_text(ui_LabelClock, "Sincro...");
+  lv_label_set_text(ui_LabelClock, "Syncing...");
   lv_obj_set_style_text_font(ui_LabelClock, &lv_font_montserrat_12, 0);
 
   // --- INFO PROTOCOLLI (TUTTO COMMENTATO) ---
@@ -2298,8 +2657,12 @@ void createTabSettings() {
 void onFarnsworthToggle(lv_event_t *e) {
   if (!btnFarnsworth) return;
 
+  LOCK();
+  const bool enabled = farnsworthEnabled;
+  UNLOCK();
+
   // Se OFF -> apri popup per impostare WPM
-  if (!farnsworthEnabled) {
+  if (!enabled) {
     showPopupFarnsworth();
   } else {
     // Se ON -> disabilita
@@ -2308,9 +2671,7 @@ void onFarnsworthToggle(lv_event_t *e) {
     calculateMorseTiming();
     UNLOCK();
 
-    lv_obj_t *label = lv_obj_get_child(btnFarnsworth, 0);
-    lv_label_set_text(label, "FARNSW: OFF");
-    lv_obj_set_style_bg_color(btnFarnsworth, lv_color_hex(0x555555), 0);  // grigio
+    updateFarnsworthButton();
     Serial.println("Farnsworth DISABLED");
   }
 }
@@ -2319,6 +2680,7 @@ void showPopupFarnsworth() {
   LOCK();
   int currentWPM = wpm;
   UNLOCK();
+  if (currentWPM <= 5) return;
   tempFarnsworthWPM = constrain(currentWPM - 8, 5, currentWPM - 1);
 
   // Creazione popup
@@ -2420,154 +2782,15 @@ void onFarnsworthSave(lv_event_t *e) {
   farnsworthWPM = tempFarnsworthWPM;
   farnsworthEnabled = true;
   calculateMorseTiming();
+  const int effectiveWpm = farnsworthWPM;
+  const int charWpm = wpm;
   UNLOCK();
 
   closePopup();
 
-  if (btnFarnsworth) {
-    lv_obj_t *label = lv_obj_get_child(btnFarnsworth, 0);
-    char buf[32];
-    sprintf(buf, "FARNSW: %d", farnsworthWPM);
-    lv_label_set_text(label, buf);
-    lv_obj_set_style_bg_color(btnFarnsworth, lv_color_hex(0x00AA00), 0);  // verde = ON
-  }
+  updateFarnsworthButton();
 
-  Serial.printf("Farnsworth ENABLED: effective=%d WPM, chars=%d WPM\n", farnsworthWPM, wpm);
-}
-// ============================================================================
-// SD LOGGING - Implementazione
-// ============================================================================
-
-// Inizializza SD logging - crea file con nome basato su uptime
-void sdLogInit() {
-  if (!SD.begin(SD_CS, SPI)) {
-    Serial.println("SD Card: init failed, logging disabled");
-    sdLoggingEnabled = false;
-    if (btnSdLog) {
-      lv_obj_t *label = lv_obj_get_child(btnSdLog, 0);
-      lv_label_set_text(label, "SD LOG: ERR");
-      lv_obj_set_style_bg_color(btnSdLog, lv_color_hex(0xAA0000), 0);  // rosso
-    }
-    return;
-  }
-
-  // Calcola "data fittizia" basata su uptime (giorni dall'accensione)
-  unsigned long uptimeDays = millis() / 86400000UL;  // giorni
-  unsigned long baseDate = 20260220;                 // Data base fittizia: 2026-02-20
-
-  // Incrementa data base di uptimeDays (semplificato - ignora mesi/anni)
-  int day = (baseDate % 100) + uptimeDays;
-  int month = (baseDate / 100) % 100;
-  int year = baseDate / 10000;
-
-  // Aggiusta overflow giorni (semplificato: tutti i mesi hanno 30 giorni)
-  while (day > 30) {
-    day -= 30;
-    month++;
-    if (month > 12) {
-      month = 1;
-      year++;
-    }
-  }
-  // Crea nome file: log_YYYYMMDD.txt
-  char fname[32];
-  sprintf(fname, "/log_%04d%02d%02d.txt", year, month, day);
-  logFileName = String(fname);
-
-  // Apri file in append mode
-  logFile = SD.open(logFileName.c_str(), FILE_APPEND);
-  if (!logFile) {
-    Serial.printf("SD Card: cannot create %s, logging disabled\n", fname);
-    sdLoggingEnabled = false;
-    if (btnSdLog) {
-      lv_obj_t *label = lv_obj_get_child(btnSdLog, 0);
-      lv_label_set_text(label, "SD LOG: ERR");
-      lv_obj_set_style_bg_color(btnSdLog, lv_color_hex(0xAA0000), 0);
-    }
-    return;
-  }
-
-  // Scrivi header se file nuovo
-  if (logFile.size() == 0) {
-    logFile.println("=== IW1RMM Morse Encoder Log ===");
-    logFile.printf("Session started: uptime %s\n", getUptimeString().c_str());
-    logFile.println();
-  } else {
-    // File esistente - aggiungi separatore sessione
-    logFile.println();
-    logFile.println("--- New session ---");
-    logFile.printf("Started: uptime %s\n", getUptimeString().c_str());
-    logFile.println();
-  }
-  logFile.flush();
-
-  Serial.printf("SD Logging enabled: %s\n", fname);
-}
-
-// Scrivi riga nel log (chiamata da vari punti)
-void sdLogWrite(String msg) {
-  // Se la SD non è pronta, usciamo subito
-  if (!sdAvailable) return;
-
-  File logFile = SD.open("/morse_log.txt", FILE_APPEND);
-  if (logFile) {
-    time_t ora = time(NULL);
-    struct tm *t = localtime(&ora);
-
-    char tBuf[25];
-    // Formato: [02/03/26 20:15:00]
-    strftime(tBuf, sizeof(tBuf), "[%d/%m/%y %H:%M:%S] ", t);
-
-    logFile.print(tBuf);
-    logFile.println(msg);
-    logFile.close();
-  }
-}
-// Calcola uptime formattato HH:MM:SS
-String getUptimeString() {
-  unsigned long uptimeMs = millis() - systemStartTime;
-  unsigned long seconds = uptimeMs / 1000;
-  unsigned long minutes = seconds / 60;
-  unsigned long hours = minutes / 60;
-
-  seconds %= 60;
-  minutes %= 60;
-  hours %= 24;  // wrap a 24h
-
-  char buf[16];
-  sprintf(buf, "%02lu:%02lu:%02lu", hours, minutes, seconds);
-  return String(buf);
-}
-
-// Event handler toggle SD Logging
-void onSdLogToggle(lv_event_t *e) {
-  if (!btnSdLog) return;
-
-  sdLoggingEnabled = !sdLoggingEnabled;
-
-  lv_obj_t *label = lv_obj_get_child(btnSdLog, 0);
-
-  if (sdLoggingEnabled) {
-    // Abilita logging
-    sdLogInit();
-
-    // Aggiorna UI solo se init è andato a buon fine
-    if (sdLoggingEnabled) {
-      lv_label_set_text(label, "SD LOG: ON");
-      lv_obj_set_style_bg_color(btnSdLog, lv_color_hex(0x00AA00), 0);  // verde
-    }
-  } else {
-    // Disabilita logging
-    if (logFile) {
-      logFile.println();
-      logFile.println("--- Session ended ---");
-      logFile.println();
-      logFile.close();
-    }
-    lv_label_set_text(label, "SD LOG: OFF");
-    lv_obj_set_style_bg_color(btnSdLog, lv_color_hex(0x555555), 0);  // grigio
-    Serial.println("SD Logging disabled");
-  }
+  Serial.printf("Farnsworth ENABLED: effective=%d WPM, chars=%d WPM\n", effectiveWpm, charWpm);
 }
 // ============================================================================
 // HSCW POPUP SLIDER - Implementazione
@@ -2689,7 +2912,6 @@ void onHscwSave(lv_event_t *e) {
 
   // Log e avviso
   Serial.printf("HSCW mode: %d WPM (dit=%.1f ms)\n", tempHscwWPM, 1200.0f / tempHscwWPM);
-  sdLogWrite(String("WPM: ") + tempHscwWPM + " (HSCW)");
 }
 
 // Annulla cambio HSCW
@@ -2727,56 +2949,64 @@ const char *getQrssModeString(QrssMode mode) {
 void updateQrssButton() {
   if (!btnQrss) return;
 
-  lv_obj_t *label = lv_obj_get_child(btnQrss, 0);
-  lv_label_set_text(label, getQrssModeString(qrssMode));
+  LOCK();
+  const QrssMode mode = qrssMode;
+  UNLOCK();
 
-  if (qrssMode == QRSS_OFF) {
-    lv_obj_set_style_bg_color(btnQrss, lv_color_hex(0x555555), 0);  // grigio
+  lv_obj_t *label = lv_obj_get_child(btnQrss, 0);
+  lv_label_set_text(label, getQrssModeString(mode));
+  lv_obj_set_style_bg_color(btnQrss, lv_color_hex(mode == QRSS_OFF ? 0x555555 : 0xFF6600), 0);
+}
+
+void updateFarnsworthButton() {
+  if (!btnFarnsworth) return;
+
+  LOCK();
+  const bool enabled = farnsworthActive();
+  const int effectiveWpm = farnsworthWPM;
+  UNLOCK();
+
+  lv_obj_t *label = lv_obj_get_child(btnFarnsworth, 0);
+  if (enabled) {
+    lv_label_set_text_fmt(label, "FARNSW: %d", effectiveWpm);
   } else {
-    lv_obj_set_style_bg_color(btnQrss, lv_color_hex(0xFF6600), 0);  // arancione
+    lv_label_set_text(label, "FARNSW: OFF");
   }
+  lv_obj_set_style_bg_color(btnFarnsworth, lv_color_hex(enabled ? 0x00AA00 : 0x555555), 0);
+}
+
+// Il chiamante tiene xMutex durante la modifica della modalita e del timing.
+static void applyQrssMode(QrssMode mode) {
+  qrssMode = mode;
+  if (mode != QRSS_OFF) qrssDitMs = (float)mode * 1000.0f;
+  calculateMorseTiming();
 }
 
 // Toggle ciclico QRSS: OFF → 3 → 6 → 10 → 30 → OFF
 void onQrssToggle(lv_event_t *e) {
-  // Cicla modalità
+  LOCK();
+  QrssMode mode;
   switch (qrssMode) {
-    case QRSS_OFF: qrssMode = QRSS_3; break;
-    case QRSS_3: qrssMode = QRSS_6; break;
-    case QRSS_6: qrssMode = QRSS_10; break;
-    case QRSS_10: qrssMode = QRSS_30; break;
-    case QRSS_30: qrssMode = QRSS_OFF; break;
-    default: qrssMode = QRSS_OFF; break;
+    case QRSS_OFF: mode = QRSS_3; break;
+    case QRSS_3: mode = QRSS_6; break;
+    case QRSS_6: mode = QRSS_10; break;
+    case QRSS_10: mode = QRSS_30; break;
+    default: mode = QRSS_OFF; break;
   }
+  if (mode != QRSS_OFF && wpm > 60) {
+    wpm = 20;
+    postDisplay(DISP_WPM, wpm);
+  }
+  applyQrssMode(mode);
+  const float ditMs = qrssDitMs;
+  UNLOCK();
 
-  // Se attivi QRSS, disabilita HSCW (mutuamente esclusivi)
-  if (qrssMode != QRSS_OFF) {
-    LOCK();
-    // Forza WPM a valore normale se era in HSCW (>60)
-    if (wpm > 60) {
-      wpm = 20;  // Default sicuro
-      postDisplay(DISP_WPM, wpm);
-    }
-
-    // Calcola timing QRSS
-    qrssDitMs = (float)qrssMode * 1000.0f;  // Converti secondi in millisecondi
-    calculateMorseTiming();
-    UNLOCK();
-
+  if (mode != QRSS_OFF) {
     Serial.printf("QRSS%d enabled: dit=%.0f ms (%.3f WPM)\n",
-                  (int)qrssMode, qrssDitMs, 1200.0f / qrssDitMs);
-    sdLogWrite(String("QRSS") + (int)qrssMode + " enabled");
+                  (int)mode, ditMs, 1200.0f / ditMs);
   } else {
-    // QRSS disabilitato → torna a timing normale
-    LOCK();
-    calculateMorseTiming();
-    UNLOCK();
-
     Serial.println("QRSS disabled, normal timing restored");
-    sdLogWrite("QRSS disabled");
   }
-
-  // Aggiorna UI
   updateQrssButton();
 }
 
@@ -2784,42 +3014,168 @@ void onQrssToggle(lv_event_t *e) {
 // BLE TASK
 // ============================================================================
 
-static volatile bool bleSetupDone = false;
+static std::atomic<bool> bleSetupDone{false};
+static bool bleSetupStarted = false;
+static std::atomic<bool> bleSetupFailed{false};
+static uint32_t bleSetupStartedAt = 0;
+
+static void logBleHeap(const char *phase, int result, UBaseType_t stackFree = 0) {
+  if (winkeyMode) return;
+  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  Serial.printf("[NIMBLE] %s rc=%d free=%u min=%u largest=%u setup_stack=%u controller=%d\n",
+                phase, result, unsigned(heap_caps_get_free_size(caps)),
+                unsigned(heap_caps_get_minimum_free_size(caps)),
+                unsigned(heap_caps_get_largest_free_block(caps)),
+                unsigned(stackFree), int(esp_bt_controller_get_status()));
+}
+
+static void failBleSetup(const char *phase) {
+  logBleHeap(phase, 0, uxTaskGetStackHighWaterMark(nullptr));
+  bleSetupFailed = true;
+  bleUiUpdatePending = true;
+}
 
 void bleSetupTask(void *param) {
-  BLEDevice::init("CW_Encoder");
-  bleServer = BLEDevice::createServer();
-  bleServer->setCallbacks(new MyServerCallbacks());
+  bleRxQueue = xQueueCreate(BLE_RX_CAPACITY + 1, sizeof(uint8_t));
+  bleRxLine = static_cast<char *>(malloc(BLE_LINE_MAX + 1));
+#if WIFI_PREP_DIAGNOSTICS
+  if (!winkeyMode) Serial.printf("[DIAG] queue_ble=%d line_ble=%d\n", bleRxQueue != NULL, bleRxLine != nullptr);
+#endif
+  if (!bleRxQueue || !bleRxLine) {
+    if (bleRxQueue) vQueueDelete(bleRxQueue);
+    free(bleRxLine);
+    bleRxQueue = NULL;
+    bleRxLine = nullptr;
+    failBleSetup("rx_alloc_failed");
+    vTaskDelete(nullptr);
+    return;
+  }
 
-  BLEService *service = bleServer->createService(BLE_SERVICE_UUID);
+  logBleHeap("before_init", 1, uxTaskGetStackHighWaterMark(nullptr));
+  const bool initialized = NimBLEDevice::init("CW_Encoder");
+  logBleHeap("after_init", initialized, uxTaskGetStackHighWaterMark(nullptr));
+  cw_nimble_trace_dump(!initialized && !winkeyMode);
+  if (!initialized || bleSetupFailed) {
+    failBleSetup("init_failed");
+    vTaskDelete(nullptr);
+    return;
+  }
 
-  bleTxCharacteristic = service->createCharacteristic(
-    BLE_CHARACTERISTIC_UUID_TX,
-    BLECharacteristic::PROPERTY_NOTIFY);
-  bleTxCharacteristic->addDescriptor(new BLE2902());
+  auto *server = NimBLEDevice::createServer();
+  auto *service = server ? server->createService(BLE_SERVICE_UUID) : nullptr;
+  if (!service) {
+    failBleSetup("service_failed");
+    vTaskDelete(nullptr);
+    return;
+  }
+  static MyServerCallbacks callbacks;
+  server->setCallbacks(&callbacks, false);
 
-  bleRxCharacteristic = service->createCharacteristic(
-    BLE_CHARACTERISTIC_UUID_RX,
-    BLECharacteristic::PROPERTY_WRITE);
-  bleRxCharacteristic->setCallbacks(new MyCallbacks());
+  logBleHeap("before_tx", 1, uxTaskGetStackHighWaterMark(nullptr));
+  bleTxCharacteristic = service->createCharacteristic(BLE_CHARACTERISTIC_UUID_TX, NIMBLE_PROPERTY::NOTIFY);
+  auto *rx = service->createCharacteristic(BLE_CHARACTERISTIC_UUID_RX, NIMBLE_PROPERTY::WRITE);
+  if (!bleTxCharacteristic || !rx) {
+    failBleSetup("characteristic_failed");
+    vTaskDelete(nullptr);
+    return;
+  }
+  // NimBLE genera il CCCD per TX a partire dalla proprieta NOTIFY.
+  static BleTxCallbacks callbacksTx;
+  static MyCallbacks callbacksRx;
+  bleTxCharacteristic->setCallbacks(&callbacksTx);
+  rx->setCallbacks(&callbacksRx);
 
-  service->start();
-  Serial.println("BLE: Stack ready");
+  if (!server->start()) {
+    failBleSetup("gatt_start_failed");
+    vTaskDelete(nullptr);
+    return;
+  }
+  logBleHeap("gatt_ready", 1, uxTaskGetStackHighWaterMark(nullptr));
+  if (!winkeyMode) Serial.println("BLE: Stack ready");
+#if WIFI_PREP_DIAGNOSTICS
+  diagBleStack.store(uxTaskGetStackHighWaterMark(NULL), std::memory_order_relaxed);
+#endif
   bleSetupDone = true;
   vTaskDelete(NULL);
 }
 
 void bleSetup() {
-  xTaskCreatePinnedToCore(bleSetupTask, "BLESetup", 8192, NULL, 5, NULL, 1);  // ERA 8192, NULL, 1, NULL, 1
-}
-void bleStop() {
-  if (!bleEnabled) return;
-  BLEDevice::stopAdvertising();
-  bleEnabled = false;
-  bleClientConnected = false;
+  if (btMemReleased(BT_MODE_BLE)) return;
+  bleSetupStartedAt = millis();
+  logBleHeap("before_task", 1);
+  const BaseType_t result = xTaskCreatePinnedToCore(bleSetupTask, "BLESetup", 8192, NULL, 5, NULL, 1);
+  bleSetupStarted = result == pdPASS;
+#if WIFI_PREP_DIAGNOSTICS
+  if (!winkeyMode) Serial.printf("[DIAG] task_ble=%ld\n", (long)result);
+#endif
+  if (!bleSetupStarted && !winkeyMode) Serial.println("INIT ERROR: BLESetup task");
   bleUiUpdatePending = true;
-  bleLogDisabledPending = true;
-  Serial.println("BLE: Stopped");
+}
+bool radioBleOwnsStack() {
+  return bleSetupStarted;
+}
+
+bool radioRestartPending() {
+  return restartRadioRequested;
+}
+
+static void scheduleRadioRestart(RadioBoot mode) {
+  if (restartRadioRequested) return;
+  nextRadio = mode;
+  restartRadioRequested = true;
+  bleUiUpdatePending = true;
+  if (!winkeyMode) Serial.printf("[RADIO] restart=%s (attendo CW a riposo)\n", radioBootName(mode));
+}
+
+bool radioAllowWifi(bool scan) {
+  if (restartRadioRequested) return false;
+  if (radioBleOwnsStack()) {
+    scheduleRadioRestart(scan ? RadioBoot::Scan : RadioBoot::Wifi);
+    return false;
+  }
+  static bool attempted = false;
+  const auto status = esp_bt_controller_get_status();
+  if (!attempted && status == ESP_BT_CONTROLLER_STATUS_IDLE) {
+    attempted = true;
+    constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const bool classicBefore = btMemReleased(BT_MODE_CLASSIC_BT);
+    const bool bleBefore = btMemReleased(BT_MODE_BLE);
+    const unsigned freeBefore = heap_caps_get_free_size(caps);
+    const unsigned largestBefore = heap_caps_get_largest_free_block(caps);
+    const unsigned minBefore = heap_caps_get_minimum_free_size(caps);
+    const bool released = btMemRelease(BT_MODE_BTDM);
+    const unsigned freeAfter = heap_caps_get_free_size(caps);
+    const unsigned largestAfter = heap_caps_get_largest_free_block(caps);
+    const unsigned minAfter = heap_caps_get_minimum_free_size(caps);
+    if (!winkeyMode) {
+      Serial.printf("[RADIO] BT release=%d controller=%d classic=%d->%d ble=%d->%d "
+                    "heap=%u->%u largest=%u->%u min=%u->%u\n",
+                    released, int(status), classicBefore, btMemReleased(BT_MODE_CLASSIC_BT),
+                    bleBefore, btMemReleased(BT_MODE_BLE), freeBefore, freeAfter,
+                    largestBefore, largestAfter, minBefore, minAfter);
+    }
+  }
+  return true;
+}
+
+static void serviceRadioRestart() {
+  if (!restartRadioRequested || adminSdBusy) return;
+  static uint32_t idleSince = 0;
+  LOCK();
+  const bool busy = buffer.length() || morseBufferBusy || isTuneMode;
+  UNLOCK();
+  const uint32_t now = millis();
+  if (busy || sdState == SD_PLAYING || digitalRead(MORSE_OUT) == HIGH ||
+      digitalRead(PADDLE_DIT) == LOW || digitalRead(PADDLE_DAH) == LOW) {
+    idleSince = 0;
+    return;
+  }
+  if (!idleSince) idleSince = now;
+  if (now - idleSince < 350) return;
+  radioBootEpoch = time(nullptr);
+  radioBootValue = radioBootToken(nextRadio);
+  radioBootInverse = ~radioBootValue;
+  ESP.restart();
 }
 
 void updateBleButton() {
@@ -2827,7 +3183,13 @@ void updateBleButton() {
   lv_obj_t *label = lv_obj_get_child(btnBle, 0);
   if (!label) return;
 
-  if (!bleEnabled) {
+  if (restartRadioRequested) {
+    lv_label_set_text(label, "Radio: restarting");
+  } else if (bleSetupFailed) {
+    lv_label_set_text(label, "BT: ERROR");
+  } else if (bleSetupStarted && !bleEnabled) {
+    lv_label_set_text(label, "BT: START");
+  } else if (!bleEnabled) {
     lv_label_set_text(label, "BT: OFF");
     lv_obj_set_style_bg_color(btnBle, lv_color_hex(0x555555), 0);
   } else if (bleClientConnected) {
@@ -2842,56 +3204,41 @@ void updateBleButton() {
 
 void bleInit() {
   if (bleEnabled) return;
-  BLEAdvertising *adv = BLEDevice::getAdvertising();
-
-  // Imposta nome nel payload advertising principale (non solo scan response)
-  BLEAdvertisementData advData;
-  advData.setName("CW_Encoder");  // ← nome nel pacchetto primario
-  advData.setFlags(0x06);         // LE General Discoverable + BR/EDR not supported
-  adv->setAdvertisementData(advData);
-
-  // Scan response con il service UUID
-  BLEAdvertisementData scanData;
-  scanData.setCompleteServices(BLEUUID(BLE_SERVICE_UUID));
-  adv->setScanResponseData(scanData);
-
-  adv->setScanResponse(true);
-  BLEDevice::startAdvertising();
+  auto *adv = NimBLEDevice::getAdvertising();
+  NimBLEAdvertisementData advData;
+  NimBLEAdvertisementData scanData;
+  if (adv) adv->enableScanResponse(true);
+  const bool started = adv && advData.setName("CW_Encoder") && advData.setFlags(0x06) &&
+                       scanData.setCompleteServices(NimBLEUUID(BLE_SERVICE_UUID)) &&
+                       adv->setAdvertisementData(advData) && adv->setScanResponseData(scanData) &&
+                       adv->start();
+  logBleHeap("advertising", started);
+  if (!started) {
+    bleSetupFailed = true;
+    bleUiUpdatePending = true;
+    return;
+  }
   bleEnabled = true;
   bleUiUpdatePending = true;
-  bleLogEnabledPending = true;
-  Serial.println("BLE: Advertising started");
+  if (!winkeyMode) Serial.println("BLE: Advertising started");
 }
 void onBleToggle(lv_event_t *e) {
-  if (bleEnabled) {
-    bleStop();
-    updateBleButton();
+  if (radioRestartPending()) return;
+  if (radioBleOwnsStack()) {
+    scheduleRadioRestart(RadioBoot::Off);
+  } else if (wifiStaHasDriver() || btMemReleased(BT_MODE_BLE)) {
+    scheduleRadioRestart(RadioBoot::Ble);
   } else {
-    if (!bleSetupDone) {
-      // Prima volta: reset come Calibra
-      Serial.println("BLE: restarting for clean init...");
-      delay(500);
-      ESP.restart();
-    }
-    bleInit();
-    updateBleButton();
-  }
-}
-/*
-void onBleToggle(lv_event_t *e) {
-  if (bleEnabled) {
-    bleStop();
-  } else {
-    if (!bleSetupDone) return;  // stack non ancora pronto
-    bleInit();
+    bleSetup();
   }
   updateBleButton();
 }
-*/
 void bleSend(const String &data) {
   if (!bleEnabled || !bleClientConnected || !bleTxCharacteristic) return;
-  bleTxCharacteristic->setValue(data.c_str());
-  bleTxCharacteristic->notify();
+  const uint16_t peer = bleNotifyPeer.load();
+  if (peer != BLE_HS_CONN_HANDLE_NONE && data.length() && data.length() <= BLE_ATT_ATTR_MAX_LEN) {
+    bleTxCharacteristic->notify(reinterpret_cast<const uint8_t *>(data.c_str()), data.length(), peer);
+  }
 }
 void bleSendLong(const String &data) {
   for (int i = 0; i < (int)data.length(); i += 20) {
@@ -2900,9 +3247,144 @@ void bleSendLong(const String &data) {
   }
 }
 
-void processBleCommand(String cmd) {
+static void k3ngReply(uint32_t peer, const String &data) {
+  if (peer & WebControl::SessionBit) return;  // WEB risponde con lo stato effettivo.
+  if (peer) TcpK3ng::reply(peer, data.c_str(), data.length());
+  else bleSend(data);
+}
+
+static void k3ngReplyLong(uint32_t peer, const String &data) {
+  if (peer) k3ngReply(peer, data);
+  else bleSendLong(data);
+}
+
+static void cancelTcpMorse(uint32_t peer) {
+  LOCK();
+  if (peer && TcpK3ng::session() != peer) {
+    UNLOCK();
+    return;
+  }
+  if (!peer || tcpMorseOwner == peer) {
+    tcpMorse = "";
+    tcpMorseOwner = 0;
+  }
+  tcpCancelSequence.fetch_add(1);
+  const uint32_t tune = tcpTuneOwner.load();
+  const bool stopTune = tune && (!peer || tune == peer);
+  if (stopTune) tcpTuneOwner.store(0);
+  const bool localTune = isTuneMode;
+  UNLOCK();
+  if (stopTune && !localTune) postDisplay(DISP_TUNE, 0);
+}
+
+static bool enqueueTcpMorse(uint32_t peer, const String &text) {
+  LOCK();
+  bool queued = false;
+  if (!stopRequested && !callMode && !Trainer::active() && remoteSessionFor(peer) == peer) {
+    if (tcpMorseOwner != peer) tcpMorse = "";
+    if (tcpMorse.length() + text.length() <= TCP_MORSE_LIMIT && tcpMorse.concat(text)) {
+      tcpMorseOwner = peer;
+      queued = true;
+    }
+  }
+  UNLOCK();
+  return queued;
+}
+
+Storage760::Access Storage760::begin() {
+  if (!sdAvailable) return Access::Absent;
+  LOCK();
+  const bool ready = !Trainer::active() && !adminSdBusy && sdState == SD_IDLE && tcpMorse.isEmpty() && !morseBufferBusy;
+  if (ready) adminSdBusy.store(true);
+  UNLOCK();
+  if (!ready) return Access::Busy;
+  if (xSemaphoreTake(sdMutex, 0) == pdTRUE) return Access::Ready;
+  adminSdBusy.store(false);
+  return Access::Busy;
+}
+
+void Storage760::end() {
+  xSemaphoreGive(sdMutex);
+  adminSdBusy.store(false);
+}
+
+bool WebManage::playTxt(uint32_t peer, const char *text) {
+  const String play(text);
+  return play.length() == strlen(text) && enqueueTcpMorse(peer, play);
+}
+
+bool QsoLocal::startPaddle() {
+  LOCK();
+  const bool ready = !Trainer::active() && !callMode && qrssMode == QRSS_OFF && !isTuneMode && !tcpTuneOwner.load() &&
+                     !beaconActive && sdState == SD_IDLE && paddleIdle() && buffer.isEmpty() &&
+                     tcpMorse.isEmpty() && !morseBufferBusy && !ditOnFlag && !dahOnFlag &&
+                     !manual_ON && !paddleChar && digitalRead(MORSE_OUT) == LOW;
+  if (ready) {
+    portENTER_CRITICAL(&rfLock);
+    callInput.store(0);
+    callMode.store(1);
+    digitalWrite(MORSE_OUT, LOW);
+    portEXIT_CRITICAL(&rfLock);
+  }
+  UNLOCK();
+  return ready;
+}
+
+void QsoLocal::stopPaddle() {
+  unsigned active = 1;
+  callMode.compare_exchange_strong(active, 2);
+}
+
+bool QsoLocal::paddleActive() { return callMode != 0; }
+unsigned QsoLocal::takePaddle() { return callInput.exchange(0); }
+
+bool Trainer::acquireKey() {
+  LOCK();
+  const bool idle = !callMode && !adminSdBusy && !radioRestartPending() && !touchCalRequested &&
+      sdState == SD_IDLE && !beaconActive && !isTuneMode && !tcpTuneOwner.load() &&
+      buffer.isEmpty() && tcpMorse.isEmpty() && !morseBufferBusy && paddleIdle() &&
+      !ditOnFlag && !dahOnFlag && !manual_ON && !paddleChar;
+  portENTER_CRITICAL(&rfLock);
+  const bool ready = idle && !trainerSerialBusy && digitalRead(MORSE_OUT) == LOW;
+  if (ready) {
+    activate();
+    digitalWrite(MORSE_OUT, LOW);
+  }
+  portEXIT_CRITICAL(&rfLock);
+  UNLOCK();
+  if (ready) TcpK3ng::cancelPeer();
+  return ready;
+}
+
+unsigned Trainer::textCount() { return sdAvailable ? unsigned(sdFileCount) : 0; }
+const char *Trainer::textName(unsigned index) { return index < textCount() ? sdFileList[index].c_str() : ""; }
+int Trainer::openText(unsigned index) {
+  if (index >= textCount()) return -1;
+  char path[128];
+  const char *name = textName(index);
+  if (strchr(name, '/') || strchr(name, '\\')) return -1;
+  const int length = snprintf(path, sizeof(path), "/sd/%s", name);
+  if (length <= 0 || size_t(length) >= sizeof(path)) return -1;
+  SdLock lock;
+  return lock ? open(path, O_RDONLY) : -1;
+}
+int Trainer::readText(int fd, char *out, size_t capacity) {
+  SdLock lock;
+  return lock ? read(fd, out, capacity) : -1;
+}
+void Trainer::closeText(int fd) {
+  SdLock lock;
+  if (lock) close(fd);
+}
+
+void processK3ngLine(String cmd, uint32_t peer) {
+  if (Trainer::active()) return;
   cmd.trim();
-  if (cmd.length() == 0) return;
+  if (cmd.length() == 0 || (peer && remoteSessionFor(peer) != peer)) return;
+  if (peer && cmd == "\\") {
+    k3ngReply(peer, "ERR: comando incompleto\n");
+    return;
+  }
 
   if (cmd.charAt(0) == '\\' && cmd.length() >= 2) {
     char cmdChar = toupper(cmd.charAt(1));
@@ -2922,12 +3404,12 @@ void processBleCommand(String cmd) {
             UNLOCK();
             postDisplay(DISP_WPM, v);
             savePreferences();
-            bleSend("WPM: " + String(v) + "\n");
+            k3ngReply(peer, "WPM: " + String(v) + "\n");
           } else {
             LOCK();
             int v = wpm;
             UNLOCK();
-            bleSend("WPM: " + String(wpm) + "\n");
+            k3ngReply(peer, "WPM: " + String(wpm) + "\n");
           }
           break;
         }
@@ -2941,12 +3423,12 @@ void processBleCommand(String cmd) {
             UNLOCK();
             postDisplay(DISP_FREQ, v);
             savePreferences();
-            bleSend("Freq: " + String(v) + " Hz\n");
+            k3ngReply(peer, "Freq: " + String(v) + " Hz\n");
           } else {
             LOCK();
             int v = audioTone;
             UNLOCK();
-            bleSend("Freq: " + String(audioTone) + " Hz\n");
+            k3ngReply(peer, "Freq: " + String(audioTone) + " Hz\n");
           }
           break;
         }
@@ -2956,24 +3438,16 @@ void processBleCommand(String cmd) {
           if (param.length() > 0) {
             int v = constrain(param.toInt(), 0, 4);
             LOCK();
-            volumeLevel = v;
-            isMuted = (v == 0);
-            switch (v) {
-              case 1: toneVol = toneVol4; break;
-              case 2: toneVol = toneVol3; break;
-              case 3: toneVol = toneVol2; break;
-              case 4: toneVol = toneVol1; break;
-              default: break;
-            }
+            const int level = volumeUiLevel(v);
+            changeVolume(level);
             UNLOCK();
-            postDisplay(DISP_VOL, v);
-            savePreferences();
-            bleSend("Vol: " + String(v) + "\n");
+            postDisplay(DISP_VOL, level);
+            k3ngReply(peer, "Vol: " + String(v) + "\n");
           } else {
             LOCK();
-            int v = volumeLevel;
+            int v = volumeUiLevel(volumeLevel);
             UNLOCK();
-            bleSend("Vol: " + String(volumeLevel) + "\n");
+            k3ngReply(peer, "Vol: " + String(v) + "\n");
           }
           break;
         }
@@ -2987,12 +3461,12 @@ void processBleCommand(String cmd) {
             calculateMorseTiming();
             UNLOCK();
             savePreferences();
-            bleSend("Weight: " + String(v) + "\n");
+            k3ngReply(peer, "Weight: " + String(v) + "\n");
           } else {
             LOCK();
             float v = spacing_Weight;
             UNLOCK();
-            bleSend("Weight: " + String(spacing_Weight) + "\n");
+            k3ngReply(peer, "Weight: " + String(spacing_Weight) + "\n");
           }
           break;
         }
@@ -3006,24 +3480,34 @@ void processBleCommand(String cmd) {
             calculateMorseTiming();
             UNLOCK();
             savePreferences();
-            bleSend("Ratio: " + String(v) + "\n");
+            k3ngReply(peer, "Ratio: " + String(v) + "\n");
           } else {
             LOCK();
             float v = dahRatio;
             UNLOCK();
-            bleSend("Ratio: " + String(dahRatio) + "\n");
+            k3ngReply(peer, "Ratio: " + String(dahRatio) + "\n");
           }
           break;
         }
 
       case 'T':
         {
+          if (peer) {
+            LOCK();
+            const bool available = !isTuneMode && !stopRequested && TcpK3ng::session() == peer;
+            const bool tune = available && tcpTuneOwner.load() != peer;
+            if (available) tcpTuneOwner.store(tune ? peer : 0);
+            UNLOCK();
+            if (available) postDisplay(DISP_TUNE, tune ? 1 : 0);
+            k3ngReply(peer, available ? (tune ? "Tune ON\n" : "Tune OFF\n") : "Tune non disponibile\n");
+            break;
+          }
           LOCK();
           isTuneMode = !isTuneMode;
           bool t = isTuneMode;
           UNLOCK();
           postDisplay(DISP_TUNE, t ? 1 : 0);
-          bleSend(t ? "Tune ON\n" : "Tune OFF\n");
+          k3ngReply(peer, t ? "Tune ON\n" : "Tune OFF\n");
           break;
         }
 
@@ -3043,7 +3527,7 @@ void processBleCommand(String cmd) {
           QrssMode v_qrss = qrssMode;
           bool v_tx = txEnabled;
           bool v_echo = echoEnabled;
-          String v_buf = buffer;
+          String v_buf = peer ? (tcpMorseOwner == peer ? tcpMorse : String()) : buffer;
           UNLOCK();
 
           String s = "";
@@ -3062,63 +3546,28 @@ void processBleCommand(String cmd) {
           s += "Buffer:   [" + v_buf + "]\n";
           s += "==============\n";
 
-          bleSendLong(s);
+          k3ngReplyLong(peer, s);
           break;
         }
 
       case 'G':
-        {  // Imposta GMT Offset: \G1 o \G2 o \G-5
-          gmtOffsetHours = param.toInt();
-          preferences.begin("cyd-morse", false);
-          preferences.putLong("gmt_off", gmtOffsetHours);
-          preferences.end();
-          bleSend("GMT impostato a: " + String(gmtOffsetHours) + "\n");
+        {
+          if (param.length() && !ClockSettings::setOffsetText(param.c_str())) k3ngReply(peer, "ERR: GMT offset -12..+14\n");
+          else k3ngReply(peer, "GMT impostato a: " + String(ClockSettings::offset()) + "\n");
           break;
         }
       case 'Z':
-        {  // Comando Seriale \Z
-          if (param.length() == 14) {
-            // === 1. IMPOSTAZIONE DATA/ORA ===
-            int gg = param.substring(0, 2).toInt();
-            int mm = param.substring(2, 4).toInt();
-            int aa = param.substring(4, 8).toInt();
-            int hh = param.substring(8, 10).toInt();
-            int mi = param.substring(10, 12).toInt();
-            int ss = param.substring(12, 14).toInt();
-
-            if (rtcHardwareFound && ds3231Write(gg, mm, aa, hh, mi, ss)) {
-              Serial.println("[RTC] Data e Ora salvate con successo sul DS3231!");
-            } else {
-              Serial.println("[RTC-ERR] Impossibile scrivere sul DS3231!");
-            }
-
-            struct tm t = { 0 };
-            t.tm_year = aa - 1900;
-            t.tm_mon = mm - 1;
-            t.tm_mday = gg;
-            t.tm_hour = hh;
-            t.tm_min = mi;
-            t.tm_sec = ss;
-            t.tm_isdst = -1;
-
-            time_t t_of_day = mktime(&t);
-            struct timeval tv = { .tv_sec = t_of_day, .tv_usec = 0 };
-            settimeofday(&tv, NULL);
-
-            Serial.printf("OK! Data impostata: %02d/%02d/%04d %02d:%02d:%02d\n", gg, mm, aa, hh, mi, ss);
-            sdLogWrite("Orologio sincronizzato");
-
-          } else if (param.length() == 0) {
-            // === 2. LETTURA RAPIDA ORA HARDWARE (Se invii solo \Z) ===
-            int dd = 0, mo = 0, yy = 0, hh = 0, mi = 0, ss = 0;
-            if (rtcHardwareFound && ds3231Read(dd, mo, yy, hh, mi, ss)) {
-              Serial.printf("[RTC READ] Ora sul chip DS3231: %02d/%02d/%04d %02d:%02d:%02d\n", dd, mo, yy, hh, mi, ss);
-            } else {
-              Serial.println("[RTC-ERR] Impossibile leggere dal DS3231!");
-            }
-
+        {
+          if (param.length()) {
+            const char *result = ClockSettings::setUtc(param.c_str());
+            k3ngReply(peer, String(result) + "\n");
           } else {
-            Serial.println("ERR: Usa \\Z (per leggere) oppure \\Z GGMMAAAAHHMMSS (per impostare)");
+            int dd, mo, yy, hh, mi, ss;
+            if (rtcHardwareFound && ds3231Read(dd, mo, yy, hh, mi, ss)) {
+              char result[80];
+              snprintf(result, sizeof(result), "[RTC READ] %02d/%02d/%04d %02d:%02d:%02d UTC\n", dd, mo, yy, hh, mi, ss);
+              k3ngReply(peer, result);
+            } else k3ngReply(peer, "[RTC-ERR] RTC absent or invalid\n");
           }
           break;
         }
@@ -3129,7 +3578,7 @@ void processBleCommand(String cmd) {
           currentMode = IAMBIC_A;
           UNLOCK();
           postDisplay(DISP_IAMBIC_MODE, (int32_t)IAMBIC_A);
-          bleSend("Mode: Iambic A\n");
+          k3ngReply(peer, "Mode: Iambic A\n");
           break;
         }
 
@@ -3139,7 +3588,7 @@ void processBleCommand(String cmd) {
           currentMode = IAMBIC_B;
           UNLOCK();
           postDisplay(DISP_IAMBIC_MODE, (int32_t)IAMBIC_B);
-          bleSend("Mode: Iambic B\n");
+          k3ngReply(peer, "Mode: Iambic B\n");
           break;
         }
 
@@ -3149,7 +3598,7 @@ void processBleCommand(String cmd) {
           currentMode = MANUAL;
           UNLOCK();
           postDisplay(DISP_IAMBIC_MODE, (int32_t)MANUAL);
-          bleSend("Mode: Manual\n");
+          k3ngReply(peer, "Mode: Manual\n");
           break;
         }
 
@@ -3161,55 +3610,55 @@ void processBleCommand(String cmd) {
             paddleReversed = rev;
             UNLOCK();
             savePreferences();
-            bleSend(rev ? "Paddle: REVERSED\n" : "Paddle: NORMAL\n");
+            k3ngReply(peer, rev ? "Paddle: REVERSED\n" : "Paddle: NORMAL\n");
           } else {
             LOCK();
             bool rev = paddleReversed;
             UNLOCK();
-            bleSend(paddleReversed ? "Paddle: REVERSED\n" : "Paddle: NORMAL\n");
+            k3ngReply(peer, paddleReversed ? "Paddle: REVERSED\n" : "Paddle: NORMAL\n");
           }
           break;
         }
 
       case 'C':
         {
-          clearBuffer();
-          postDisplay(DISP_CLEAR);
-          bleSend("Buffer cleared\n");
+          if (peer) cancelTcpMorse(peer);
+          else {
+            clearBuffer();
+            postDisplay(DISP_CLEAR);
+          }
+          k3ngReply(peer, "Buffer cleared\n");
           break;
         }
 
       case 'U':
         {
           LOCK();
-          int len = buffer.length();
+          int len = peer ? (tcpMorseOwner == peer ? tcpMorse.length() : 0) : buffer.length();
           UNLOCK();
-          bleSend("Buffer chars: " + String(len) + "\n");
+          k3ngReply(peer, "Buffer chars: " + String(len) + "\n");
           break;
         }
 
       case 'Q':
         {
           if (param.length() > 0) {
-            int mode = constrain(param.toInt(), 0, 30);
-            if (mode == 0) qrssMode = QRSS_OFF;
-            else if (mode == 3) qrssMode = QRSS_3;
-            else if (mode == 6) qrssMode = QRSS_6;
-            else if (mode == 10) qrssMode = QRSS_10;
-            else if (mode == 30) qrssMode = QRSS_30;
-            else {
-              bleSend("Invalid QRSS (0,3,6,10,30)\n");
+            const int mode = constrain(param.toInt(), 0, 30);
+            if (mode != 0 && mode != 3 && mode != 6 && mode != 10 && mode != 30) {
+              k3ngReply(peer, "Invalid QRSS (0,3,6,10,30)\n");
               break;
             }
             LOCK();
             if (wpm > 60) wpm = 20;
-            if (qrssMode != QRSS_OFF) qrssDitMs = (float)qrssMode * 1000.0f;
-            calculateMorseTiming();
+            applyQrssMode(static_cast<QrssMode>(mode));
             UNLOCK();
-            updateQrssButton();
-            bleSend(qrssMode == QRSS_OFF ? "QRSS disabled\n" : "QRSS" + String(mode) + " enabled\n");
+            postDisplay(DISP_QRSS);
+            k3ngReply(peer, mode == 0 ? "QRSS disabled\n" : "QRSS" + String(mode) + " enabled\n");
           } else {
-            bleSend(qrssMode == QRSS_OFF ? "QRSS: OFF\n" : "QRSS" + String((int)qrssMode) + "\n");
+            LOCK();
+            const QrssMode mode = qrssMode;
+            UNLOCK();
+            k3ngReply(peer, mode == QRSS_OFF ? "QRSS: OFF\n" : "QRSS" + String((int)mode) + "\n");
           }
           break;
         }
@@ -3223,7 +3672,8 @@ void processBleCommand(String cmd) {
               farnsworthEnabled = false;
               calculateMorseTiming();
               UNLOCK();
-              bleSend("Farnsworth DISABLED\n");
+              postDisplay(DISP_FARNSWORTH);
+              k3ngReply(peer, "Farnsworth DISABLED\n");
             } else {
               LOCK();
               if (eff >= wpm) eff = wpm - 1;
@@ -3231,10 +3681,15 @@ void processBleCommand(String cmd) {
               farnsworthEnabled = true;
               calculateMorseTiming();
               UNLOCK();
-              bleSend("Farnsworth: effective=" + String(eff) + " WPM\n");
+              postDisplay(DISP_FARNSWORTH);
+              k3ngReply(peer, "Farnsworth: effective=" + String(eff) + " WPM\n");
             }
           } else {
-            bleSend(farnsworthEnabled ? "Farnsworth: ON eff=" + String(farnsworthWPM) + "\n" : "Farnsworth: OFF\n");
+            LOCK();
+            const bool enabled = farnsworthEnabled;
+            const int effectiveWpm = farnsworthWPM;
+            UNLOCK();
+            k3ngReply(peer, enabled ? "Farnsworth: ON eff=" + String(effectiveWpm) + "\n" : "Farnsworth: OFF\n");
           }
           break;
         }
@@ -3248,28 +3703,38 @@ void processBleCommand(String cmd) {
               msg.trim();
               if (msg.length() == 0) {
                 // Query
-                bleSend("Memory " + String(letter) + " = [" + k3ngMem[letter - 'A'] + "]\n");
+                const String &memory = k3ngMem[letter - 'A'];
+                if (peer && memory.length() > TCP_MORSE_LIMIT) {
+                  k3ngReply(peer, "ERR: memoria troppo lunga per TCP\n");
+                } else {
+                  k3ngReply(peer, "Memory " + String(letter) + " = [" + memory + "]\n");
+                }
               } else {
                 // Set
                 int idx = letter - 'A';
                 k3ngMem[idx] = msg;
                 saveMemory(idx);
-                bleSend("Memory " + String(letter) + " saved: [" + msg + "]\n");
+                k3ngReply(peer, "Memory " + String(letter) + " saved: [" + msg + "]\n");
               }
-            } else bleSend("ERR: use A-Z\n");
+            } else k3ngReply(peer, "ERR: use A-Z\n");
           } else {
             // \P — lista tutte le memorie non vuote
             String s = "=== Memories ===\n";
             bool any = false;
             for (int i = 0; i < NUM_MEM; i++) {
               if (k3ngMem[i].length() > 0) {
+                if (peer && s.length() + k3ngMem[i].length() > 1500) {
+                  s += "Lista parziale: interrogare le singole memorie\n";
+                  any = true;
+                  break;
+                }
                 s += String((char)('A' + i)) + ": [" + k3ngMem[i] + "]\n";
                 any = true;
               }
             }
             if (!any) s += "(all empty)\n";
             s += "================\n";
-            bleSendLong(s);
+            k3ngReplyLong(peer, s);
           }
           break;
         }
@@ -3278,13 +3743,19 @@ void processBleCommand(String cmd) {
           if (param.length() >= 1) {
             char letter = param.charAt(0);
             if (letter >= 'A' && letter <= 'Z') {
-              String msg = k3ngMem[letter - 'A'];
+              const String &msg = k3ngMem[letter - 'A'];
               if (msg.length() > 0) {
-                LOCK();
-                buffer += msg;
-                UNLOCK();
-                bleSend("Sending memory " + String(letter) + ": " + msg + "\n");
-              } else bleSend("Memory " + String(letter) + " empty\n");
+                if (peer && !enqueueTcpMorse(peer, msg)) {
+                  k3ngReply(peer, "ERR: coda CW TCP piena o non disponibile\n");
+                  break;
+                }
+                if (!peer) {
+                  LOCK();
+                  buffer += msg;
+                  UNLOCK();
+                }
+                k3ngReply(peer, "Sending memory " + String(letter) + ": " + msg + "\n");
+              } else k3ngReply(peer, "Memory " + String(letter) + " empty\n");
             }
           }
           break;
@@ -3296,17 +3767,14 @@ void processBleCommand(String cmd) {
           currentMode = AUTO_MODE;
           UNLOCK();
           postDisplay(DISP_IAMBIC_MODE, (int32_t)AUTO_MODE);
-          bleSend("Mode: Auto\n");
+          k3ngReply(peer, "Mode: Auto\n");
           break;
         }
 
       case 'X':
         {
-          LOCK();
-          txEnabled = !txEnabled;
-          bool tx = txEnabled;
-          UNLOCK();
-          bleSend(tx ? "TX: ENABLED\n" : "TX: DISABLED (sidetone only)\n");
+          const bool tx = toggleTxEnabled();
+          k3ngReply(peer, tx ? "TX: ENABLED\n" : "TX: DISABLED (sidetone only)\n");
           break;
         }
 
@@ -3315,18 +3783,26 @@ void processBleCommand(String cmd) {
           LOCK();
           echoEnabled = !echoEnabled;
           bool ec = echoEnabled;
+          if (peer) tcpEchoOwner.store(ec ? peer : 0);
           UNLOCK();
-          bleSend(ec ? "Echo: ON\n" : "Echo: OFF\n");
+          k3ngReply(peer, ec ? "Echo: ON\n" : "Echo: OFF\n");
           break;
         }
 
 
       case 'V':
         {
-          bleSend("=== " + TITLE + " " + VERSION + " ===\n");
-          bleSend("HW: ESP32-CYD ILI9341\nProtocol: K3NG\nAuthor: IW1RMM\n");
+          k3ngReply(peer, "=== " + TITLE + " " + VERSION + " ===\n");
+          k3ngReply(peer, "HW: ESP32-CYD ILI9341\nProtocol: K3NG\nAuthor: IW1RMM\n");
           break;
         }
+
+      case 'J':
+        if (peer) {
+          k3ngReply(peer, "Touch calibration started on CYD\n");
+          touchCalRequested = true;
+        } else k3ngReply(peer, "Unknown cmd: " + cmd + "\n");
+        break;
 
       case 'H':
         {
@@ -3349,48 +3825,66 @@ void processBleCommand(String cmd) {
           s += "\\H=Help\n";
           s += "\\Z=DateTime \\G=GMT\n";
           s += "text=send as morse\n";
-          bleSendLong(s);
+          k3ngReplyLong(peer, s);
           break;
         }
 
       default:
-        bleSend("Unknown cmd: " + cmd + "\n");
+        k3ngReply(peer, "Unknown cmd: " + cmd + "\n");
         break;
     }
   } else {
     // Testo normale → metti in coda morse
-    LOCK();
-    buffer += cmd;
-    UNLOCK();
-    bleSend("TX: " + cmd + "\n");
+    if (peer && !enqueueTcpMorse(peer, cmd)) {
+      k3ngReply(peer, "ERR: coda CW TCP piena o non disponibile\n");
+      return;
+    }
+    if (!peer) {
+      LOCK();
+      buffer += cmd;
+      UNLOCK();
+    }
+    k3ngReply(peer, "TX: " + cmd + "\n");
   }
 }
 
 void checkSerialBle() {
-  if (!bleEnabled || bleRxBuffer.length() == 0) return;
-  static String bleCommand = "";
-  while (bleRxBuffer.length() > 0) {
-    char c = bleRxBuffer.charAt(0);
-    bleRxBuffer.remove(0, 1);
-    if (c == '\n' || c == '\r') {
-      if (bleCommand.length() > 0) {
-        processBleCommand(bleCommand);
-        bleCommand = "";
+  if (!bleEnabled) return;
+  char *const line = bleRxLine;
+  static size_t length = 0;
+  static bool tooLong = false;
+  if (Trainer::active()) {
+    length = 0;
+    tooLong = false;
+    xQueueReset(bleRxQueue);
+    return;
+  }
+  uint8_t c;
+  const UBaseType_t pending = uxQueueMessagesWaiting(bleRxQueue);
+  for (UBaseType_t i = 0; i < pending && xQueueReceive(bleRxQueue, &c, 0) == pdPASS; ++i) {
+    if (c == BLE_RX_ABORT) {
+      length = 0;
+      tooLong = false;
+    } else if (isBleLineEnd(c)) {
+      if (length > 0 && !tooLong) {
+        line[length] = '\0';
+        processK3ngLine(String(line), 0);
       }
-    } else {
-      bleCommand += c;
+      length = 0;
+      tooLong = false;
+    } else if (!tooLong) {
+      if (length < BLE_LINE_MAX) {
+        line[length++] = static_cast<char>(c);
+      } else {
+        tooLong = true;
+        recordBleDrop();
+      }
     }
   }
 }
 
-void createTabSpare() {
-  lv_obj_t *label = lv_label_create(tabSpare);
-  lv_label_set_text(label, "Spare Tab\n(Reserved for future features)");
-  lv_obj_center(label);
-}
-
 // ============================================================================
-// DISPLAY QUEUE PROCESSING [FIX-1] chiamato SOLO dal lvglTask (Core 0)
+// DISPLAY QUEUE PROCESSING [FIX-1] chiamato solo dal loop Arduino (Core 1)
 // ============================================================================
 void processDisplayQueue() {
   DisplayMsg m;
@@ -3499,21 +3993,18 @@ void processDisplayQueue() {
         break;
 
       case DISP_FARNSWORTH:
-        if (btnFarnsworth) {
-          lv_obj_t *lbl = lv_obj_get_child(btnFarnsworth, 0);
-          if (m.payload.i32 > 0) {
-            char buf[32];
-            sprintf(buf, "FARNSW: %d", (int)m.payload.i32);
-            lv_label_set_text(lbl, buf);
-            lv_obj_set_style_bg_color(btnFarnsworth, lv_color_hex(0x00AA00), 0);
-          } else {
-            lv_label_set_text(lbl, "FARNSW: OFF");
-            lv_obj_set_style_bg_color(btnFarnsworth, lv_color_hex(0x555555), 0);
-          }
-        }
+        updateFarnsworthButton();
+        break;
+
+      case DISP_QRSS:
+        updateQrssButton();
         break;
     }
   }
+
+  const uint32_t pending = displayRefreshPending.exchange(0);
+  if (pending & REFRESH_QRSS) updateQrssButton();
+  if (pending & REFRESH_FARNSWORTH) updateFarnsworthButton();
 }
 
 // Aggiorna LED TX su entrambi i tab
@@ -3649,35 +4140,13 @@ void onWpmDown(lv_event_t *e) {
 
 void onVolUp(lv_event_t *e) {
   LOCK();
-  if (volumeLevel > 0) {
-    volumeLevel--;
-    if (volumeLevel == 0) {
-      isMuted = true;
-    } else {
-      isMuted = false;
-      switch (volumeLevel) {
-        case 1: toneVol = toneVol1; break;
-        case 2: toneVol = toneVol2; break;
-        case 3: toneVol = toneVol3; break;
-        case 4: toneVol = toneVol4; break;
-      }
-    }
-  }
+  changeVolume(constrain(volumeLevel - 1, 0, 4));
   UNLOCK();
   updateStatusLabels();
 }
 void onVolDown(lv_event_t *e) {
   LOCK();
-  if (volumeLevel < 4) {
-    volumeLevel++;
-    isMuted = false;
-    switch (volumeLevel) {
-      case 1: toneVol = toneVol1; break;
-      case 2: toneVol = toneVol2; break;
-      case 3: toneVol = toneVol3; break;
-      case 4: toneVol = toneVol4; break;
-    }
-  }
+  changeVolume(constrain(volumeLevel + 1, 0, 4));
   UNLOCK();
   updateStatusLabels();
 }
@@ -3742,8 +4211,8 @@ void onIambicMode(lv_event_t *e) {
   }
 }
 
-static unsigned long msgBtnPressTime[6] = { 0 };
-static bool msgBtnDown[6] = { false };
+static unsigned long msgBtnPressTime[7] = { 0 };
+static bool msgBtnDown[7] = { false };
 
 void handleMsgBtn(lv_event_t *e, int idx, String &msg) {
   lv_event_code_t code = lv_event_get_code(e);
@@ -3759,8 +4228,13 @@ void handleMsgBtn(lv_event_t *e, int idx, String &msg) {
     } else {
       // Short press: invia messaggio
       LOCK();
-      buffer += " ";  // spazio iniziale sempre, anche se buffer vuoto
-      buffer += msg;
+      if (idx == 6) {
+        if (macroCustomized) buffer += macroMessage;
+        else buffer += cqMessage + " " + nameMessage + " " + qthMessage + " " + rstMessage;
+      } else {
+        buffer += " ";
+        buffer += msg;
+      }
       isBufferMode = true;
       UNLOCK();
       postDisplay(DISP_KEYER_LABEL, 1);
@@ -3817,16 +4291,14 @@ void onTune(lv_event_t *e) {
 }
 
 void onMacro(lv_event_t *e) {
-  LOCK();
-  macroMessage = cqMessage + " " + nameMessage + " " + qthMessage + " " + rstMessage;
-  buffer += macroMessage;
-  isBufferMode = true;
-  UNLOCK();
-  lv_label_set_text(lv_obj_get_child(btnKeyerMode, 0), "BUFFER");
-  lv_obj_set_style_bg_color(btnKeyerMode, lv_color_hex(0x00AA00), 0);
+  handleMsgBtn(e, 6, macroMessage);
 }
 
 void onStop(lv_event_t *e) {
+  QsoLocal::stopPaddle();
+  WebControl::setEnabled(false);
+  TcpK3ng::cancelPeer();
+  cancelTcpMorse(0);
   LOCK();
   stopRequested = true;
   beaconActive = false;
@@ -3852,10 +4324,7 @@ void onStop(lv_event_t *e) {
 }
 
 void onRecalibrate(lv_event_t *e) {
-  touchCalReset();  // resetta solo namespace "touch_cal"
-  Serial.println("Calibration reset - restarting...");
-  delay(500);
-  ESP.restart();
+  touchCalRequested = true;
 }
 
 void onProtocolToggle(lv_event_t *e) {
@@ -4017,51 +4486,53 @@ void onPopupCancel(lv_event_t *e) {
 // ============================================================================
 // EDITOR MESSAGGI  — tastiera LVGL, long press su CQ/NAME/ecc
 // ============================================================================
-static const char *msgNames[] = { "CQ", "NAME", "ANT/RIG", "QTH", "RST", "TEST" };
+static const char *msgNames[] = { "CQ", "NAME", "ANT/RIG", "QTH", "RST", "TEST", "MACRO" };
+
+static String *macroAt(unsigned index) {
+  String *const items[] = {&cqMessage, &nameMessage, &antRigMessage, &qthMessage, &rstMessage, &testMessage, &macroMessage};
+  return index < 7 ? items[index] : nullptr;
+}
+
+bool WebManage::readMacro(unsigned index, char *out, size_t capacity) {
+  const String *msg = macroAt(index);
+  if (!msg) return false;
+  LOCK();
+  const bool fits = msg->length() < capacity;
+  if (fits) memcpy(out, msg->c_str(), msg->length() + 1);
+  UNLOCK();
+  return fits;
+}
+
+bool WebManage::saveMacro(unsigned index, const char *text) {
+  String *msg = macroAt(index);
+  if (!msg || macroSaveBusy.exchange(true)) return false;
+  String value(text);
+  value.toUpperCase();
+  Preferences settings;
+  char key[5];
+  snprintf(key, sizeof(key), "msg%u", index);
+  bool ok = false;
+  if (value.length() == strlen(text) && settings.begin("cyd-morse", false)) {
+    const size_t written = settings.putString(key, value);
+    ok = written ? written == value.length() : value.isEmpty() && settings.getString(key, "!").isEmpty();
+    settings.end();
+    if (ok) {
+      LOCK();
+      *msg = std::move(value);
+      if (index == 6) macroCustomized = true;
+      UNLOCK();
+    }
+  }
+  macroSaveBusy.store(false);
+  return ok;
+}
 
 void onMsgEditorSave(lv_event_t *e) {
   if (!msgEditorTA || msgEditIndex < 0) return;
-
-  String newMsg = String(lv_textarea_get_text(msgEditorTA));
-  newMsg.toUpperCase();
-
-  // Aggiorna la variabile globale corretta
-  char key[8];
-  switch (msgEditIndex) {
-    case 0:
-      cqMessage = newMsg;
-      snprintf(key, 8, "msg0");
-      break;
-    case 1:
-      nameMessage = newMsg;
-      snprintf(key, 8, "msg1");
-      break;
-    case 2:
-      antRigMessage = newMsg;
-      snprintf(key, 8, "msg2");
-      break;
-    case 3:
-      qthMessage = newMsg;
-      snprintf(key, 8, "msg3");
-      break;
-    case 4:
-      rstMessage = newMsg;
-      snprintf(key, 8, "msg4");
-      break;
-    case 5:
-      testMessage = newMsg;
-      snprintf(key, 8, "msg5");
-      break;
-    default: return;
+  if (!WebManage::saveMacro(msgEditIndex, lv_textarea_get_text(msgEditorTA))) {
+    Serial.println("[MACRO] Salvataggio non riuscito");
+    return;
   }
-
-  // Salvataggio NVS con flush garantito
-  preferences.begin("cyd-morse", false);
-  bool ok = preferences.putString(key, newMsg);
-  preferences.end();
-
-  Serial.printf("[SAVE] msg%d = \"%s\" -> %s\n",
-                msgEditIndex, newMsg.c_str(), ok ? "OK" : "FAILED");
 
   // Chiudi editor
   if (msgEditorKb) {
@@ -4091,12 +4562,12 @@ void showMsgEditor(int idx) {
 
   msgEditIndex = idx;
 
-  String *msgs[] = {
-    &cqMessage, &nameMessage, &antRigMessage,
-    &qthMessage, &rstMessage, &testMessage
-  };
-
-  String current = (idx >= 0 && idx < 6) ? *msgs[idx] : "";
+  const String *message = idx < 0 ? nullptr : macroAt(unsigned(idx));
+  LOCK();
+  String current = idx == 6 && !macroCustomized
+      ? cqMessage + " " + nameMessage + " " + qthMessage + " " + rstMessage
+      : message ? *message : "";
+  UNLOCK();
 
   // Overlay fullscreen 320x240
 
@@ -4114,7 +4585,7 @@ void showMsgEditor(int idx) {
   //
   char title[32];
   snprintf(title, sizeof(title), "Edit: %s",
-           idx < 6 ? msgNames[idx] : "MSG");
+           idx >= 0 && idx < 7 ? msgNames[idx] : "MSG");
 
   lv_obj_t *lTitle = lv_label_create(overlay);
   lv_label_set_text(lTitle, title);
@@ -4130,7 +4601,7 @@ void showMsgEditor(int idx) {
   lv_obj_set_pos(ta, 6, 16);
   lv_textarea_set_text(ta, current.c_str());
   lv_textarea_set_one_line(ta, true);
-  lv_textarea_set_max_length(ta, 60);
+  lv_textarea_set_max_length(ta, idx == 6 ? max(192u, unsigned(current.length())) : 60u);
   lv_obj_set_style_text_font(ta, &lv_font_montserrat_12, 0);
   lv_obj_set_style_pad_all(ta, 4, 0);
   msgEditorTA = ta;
@@ -4172,19 +4643,7 @@ void showMsgEditor(int idx) {
 
   // Tastiera 4 righe compatta
 
-  lv_obj_t *kb = lv_keyboard_create(overlay);
-  lv_obj_set_width(kb, 320);
-  lv_obj_set_height(kb, 150);
-  lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
-
-  lv_obj_set_style_pad_top(kb, 1, LV_PART_ITEMS);
-  lv_obj_set_style_pad_bottom(kb, 1, LV_PART_ITEMS);
-  lv_obj_set_style_pad_left(kb, 2, LV_PART_ITEMS);
-  lv_obj_set_style_pad_right(kb, 2, LV_PART_ITEMS);
-  lv_obj_set_style_border_width(kb, 1, LV_PART_ITEMS);
-
-  lv_keyboard_set_textarea(kb, ta);
-  lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_UPPER);
+  lv_obj_t *kb = createEditorKeyboard(overlay, ta, LV_KEYBOARD_MODE_TEXT_UPPER);
 
   msgEditorKb = kb;
 }
@@ -4531,7 +4990,9 @@ void clearBuffer() {
 void sendContestMsg() {
   char numStr[5];
   snprintf(numStr, sizeof(numStr), " %03d", contestCounter);
+  LOCK();
   String msg = rstMessage + String(numStr);
+  UNLOCK();
   addToBuffer(msg);
   LOCK();
   contestActive = true;
@@ -4540,20 +5001,23 @@ void sendContestMsg() {
 
 // [FIX-2] morseToneOn/Off usano morseDelay invece di delay()
 void morseToneOn(int ms) {
+  if (Trainer::phase() == Trainer::Phase::Stopping) return;
+  if (morseTcpSession && !tcpElementAllowed()) return;
   LOCK();
   bool muted = isMuted;
   dac_cosine_atten_t vol = toneVol;
   int freq = audioTone;
   bool txOn = txEnabled;
   UNLOCK();
-  if (txOn) digitalWrite(MORSE_OUT, HIGH);  // \X: key fisico solo se TX abilitato
+  if ((morseTcpSession & WebControl::SessionBit) && !tcpElementAllowed()) return;
+  if (txOn) setRfHigh();  // \X: key fisico solo se TX abilitato
   if (!muted) {
     dac1.outputCW(freq, vol);
     dac1.enable();
   }  // sidetone sempre
   postDisplay(DISP_TX_LED, 1);
   morseDelay(ms);
-  if (txOn) digitalWrite(MORSE_OUT, LOW);
+  digitalWrite(MORSE_OUT, LOW);
   dac1.disable();
   postDisplay(DISP_TX_LED, 0);
 }
@@ -4567,7 +5031,7 @@ void sendDit(int ditLen) {
   LOCK();
   int es = (int)elemSpace;
   UNLOCK();
-  morseToneOff(es);
+  morseToneOff(Trainer::active() ? Trainer::ditMs() : es);
 }
 
 void sendDah(int dahLen) {
@@ -4575,17 +5039,12 @@ void sendDah(int dahLen) {
   LOCK();
   int es = (int)elemSpace;
   UNLOCK();
-  morseToneOff(es);
+  morseToneOff(Trainer::active() ? Trainer::ditMs() : es);
 }
 
 void sendFromBuffer() {
   LOCK();
-  bool stop = stopRequested;
-  int blen = buffer.length();
-  UNLOCK();
-
-  if (stop) {
-    LOCK();
+  if (stopRequested) {
     buffer = "";
     stopRequested = false;
     isBufferMode = false;
@@ -4593,40 +5052,58 @@ void sendFromBuffer() {
     postDisplay(DISP_KEYER_LABEL, 0);
     return;
   }
-  if (blen == 0) return;
 
-  LOCK();
-  char c = buffer.charAt(0);
+  const bool remote = buffer.isEmpty();
+  if (remote && tcpMorseOwner != remoteSessionFor(tcpMorseOwner)) {
+    tcpMorse = "";
+    tcpMorseOwner = 0;
+  }
+  String &pending = remote ? tcpMorse : buffer;
+  if (!pending.length() || (remote && (!paddleIdle() || ditOnFlag || dahOnFlag || manual_ON))) {
+    UNLOCK();
+    return;
+  }
 
-  // Controlla se è un prosign <XX>
+  morseBufferBusy = true;
+  if (remote) {
+    morseTcpSession = tcpMorseOwner;
+    morseTcpSequence = tcpCancelSequence.load();
+    morseTcpInterrupted = false;
+  }
+  const char c = pending.charAt(0);
+  String prosign;
+  int consumed = 1;
   if (c == '<') {
-    int closeIdx = buffer.indexOf('>');
+    const int closeIdx = pending.indexOf('>');
     if (closeIdx > 1 && closeIdx <= 4) {
-      // Estrai codice prosign es. "AR" da "<AR>"
-      String prosignCode = buffer.substring(1, closeIdx);
-      prosignCode.toUpperCase();
-      buffer.remove(0, closeIdx + 1);
-      blen = buffer.length();
-      UNLOCK();
-      Serial.printf("<%s>", prosignCode.c_str());
-      sendProsign(prosignCode);
-      if (blen == 0) {
-        LOCK();
-        isBufferMode = false;
-        UNLOCK();
-        postDisplay(DISP_KEYER_LABEL, 0);
-      }
-      return;
+      prosign = pending.substring(1, closeIdx);
+      prosign.toUpperCase();
+      consumed = closeIdx + 1;
     }
   }
 
-  buffer.remove(0, 1);
-  blen = buffer.length();
+  pending.remove(0, consumed);
+  const bool empty = pending.isEmpty();
   UNLOCK();
-  Serial.print(c);
-  sendMorseChar(c);
+  if (prosign.length()) {
+    if (!remote) Serial.printf("<%s>", prosign.c_str());
+    sendProsign(prosign);
+  } else {
+    if (!remote) Serial.print(c);
+    sendMorseChar(c);
+  }
 
-  if (blen == 0) {
+  if (remote && morseTcpInterrupted) {
+    LOCK();
+    if (tcpMorseOwner == morseTcpSession && tcpCancelSequence.load() == morseTcpSequence) {
+      tcpMorse = "";
+      tcpMorseOwner = 0;
+    }
+    UNLOCK();
+  }
+  morseTcpSession = 0;
+  morseBufferBusy = false;
+  if (!remote && empty) {
     LOCK();
     isBufferMode = false;
     UNLOCK();
@@ -4642,7 +5119,9 @@ void sendProsign(const String &code) {
   LOCK();
   int ditLen = (int)ditLength;
   int dahLen = (int)dahLength;
-  int cs = (int)charSpace;
+  // sendDit/sendDah already include the final element gap.
+  const int csAfterElement = (int)charSpace - (int)elemSpace;
+  int cs = qrssMode != QRSS_OFF ? (int)charSpace : max(0, csAfterElement);
   UNLOCK();
 
   // Mappa prosign -> sequenza dit/dah
@@ -4713,7 +5192,11 @@ void sendProsign(const String &code) {
   morseToneOff(cs);  // inter-char space dopo il prosign
   // Mostra sul display come <XX>
   String disp = "<" + code + ">";
-  for (int i = 0; i < disp.length(); i++) postDisplayChar(disp.charAt(i));
+  for (int i = 0; i < disp.length(); i++) {
+    const char c = disp.charAt(i);
+    postDisplayChar(c);
+    if (!morseTcpSession || !morseTcpInterrupted) WebControl::recordCharacter(c, morseTcpSession);
+  }
 }
 
 void sendMorseChar(char c) {
@@ -4721,16 +5204,28 @@ void sendMorseChar(char c) {
   LOCK();
   int ditLen = (int)ditLength;
   int dahLen = (int)dahLength;
-  int cs = (int)charSpace;
-  int ws = (int)(wordSpace_ - charSpace);
+  // sendDit/sendDah already include the final element gap.
+  const int csAfterElement = (int)charSpace - (int)elemSpace;
+  int cs = qrssMode != QRSS_OFF ? (int)charSpace : max(0, csAfterElement);
+  int ws = qrssMode != QRSS_OFF ? (int)(wordSpace_ - charSpace) : (int)wordSpace_ - (int)charSpace;
   UNLOCK();
+  const bool training = Trainer::active();
+  if (training) {
+    ditLen = Trainer::ditMs();
+    dahLen = ditLen * 3;
+    cs = Trainer::playbackGapMs(false) - ditLen;
+    ws = Trainer::playbackGapMs(true) - Trainer::playbackGapMs(false);
+  }
 
   if (c == ' ') {
     morseToneOff(ws);
+    if (training) return;
     postDisplayChar(c);
+    if (!morseTcpSession || !morseTcpInterrupted) WebControl::recordCharacter(c, morseTcpSession);
     return;
   }
 
+  bool supported = true;
   switch (c) {
     case 'A':
       sendDit(ditLen);
@@ -4992,10 +5487,12 @@ void sendMorseChar(char c) {
       sendDit(ditLen);
       sendDah(dahLen);
       break;  // BT
-    default: morseToneOff(ditLen * 2); break;
+    default: supported = false; morseToneOff(ditLen * 2); break;
   }
   morseToneOff(cs);    // inter-char space
+  if (training) return;
   postDisplayChar(c);  // aggiorna barra blu tramite queue
+  if (supported && (!morseTcpSession || !morseTcpInterrupted)) WebControl::recordCharacter(c, morseTcpSession);
 }
 
 // ============================================================================
@@ -5008,7 +5505,7 @@ void paddle_morse_On() {
   int freq = audioTone;
   bool txOn = txEnabled;
   UNLOCK();
-  if (txOn) digitalWrite(MORSE_OUT, HIGH);  // \X: key fisico solo se TX abilitato
+  if (txOn) setRfHigh();  // \X: key fisico solo se TX abilitato
   if (!muted) {
     dac1.outputCW(freq, vol);
     dac1.enable();
@@ -5016,10 +5513,7 @@ void paddle_morse_On() {
   postDisplay(DISP_TX_LED, 1);
 }
 void paddle_morse_Off() {
-  LOCK();
-  bool txOn = txEnabled;
-  UNLOCK();
-  if (txOn) digitalWrite(MORSE_OUT, LOW);
+  digitalWrite(MORSE_OUT, LOW);
   dac1.disable();
   postDisplay(DISP_TX_LED, 0);
 }
@@ -5046,13 +5540,17 @@ void paddleTimer() {
   int dALen = (int)dahLength;
   int eLen = (int)elemSpace;
   UNLOCK();
+  if (Trainer::active()) {
+    dLen = eLen = Trainer::ditMs();
+    dALen = 3 * dLen;
+  }
   if (ditToneFlag && (paddleCountTime - paddleStartTime >= (unsigned long)dLen)) {
     paddleEndTime = paddleCountTime;
     paddle_morse_Off();
     ditToneFlag = false;
     paddleOutTime = paddleCountTime;
     // DIT finito: shift left senza +1 (uguale a vecchio sketch: E=. -> index 2 = 1<<1)
-    morseNum = morseNum << 1;
+    morseNum = Trainer::active() && morseNum >= mySetSize ? mySetSize : morseNum << 1;
     paddleChar = true;
     paddleSpace = false;
   }
@@ -5062,7 +5560,7 @@ void paddleTimer() {
     dahToneFlag = false;
     paddleOutTime = paddleCountTime;
     // DAH finito: shift left + 1 (uguale a vecchio sketch: T=- -> index 3 = (1<<1)+1)
-    morseNum = (morseNum << 1) + 1;
+    morseNum = Trainer::active() && morseNum >= mySetSize ? mySetSize : (morseNum << 1) + 1;
     paddleChar = true;
     paddleSpace = false;
   }
@@ -5078,16 +5576,35 @@ void printDitDah() {
   LOCK();
   float dLen = ditLength;
   UNLOCK();
-  unsigned long elementL = (unsigned long)dLen;  // lunghezza dit in ms
+  const bool training = Trainer::active();
+  unsigned long elementL = training ? Trainer::ditMs() : (unsigned long)dLen;
 
   // Se il carattere  pronto e non c'e tono in corso
   if (paddleChar && !ditToneFlag && !dahToneFlag) {
     paddleInTime = millis();
-    if ((paddleInTime - paddleOutTime) >= elementL * 2) {
+    if ((paddleInTime - paddleOutTime) >= (training ? Trainer::characterGapMs() : elementL * 2)) {
       // Inter-character space: decodifica
       if (morseNum >= 0 && morseNum < mySetSize && mySet[morseNum] != 0) {
         char decoded = mySet[morseNum];
+        if (training) {
+          Trainer::decoded(decoded);
+          paddleChar = false;
+          paddleSpace = true;
+          morseNum = 1;
+          return;
+        }
+        if (callMode == 1) {
+          unsigned pending = callInput.load();
+          unsigned shift = 0;
+          while (shift < 32 && ((pending >> shift) & 255)) shift += 8;
+          if (shift < 32) callInput.compare_exchange_strong(pending, pending | (unsigned(uint8_t(decoded)) << shift));
+          paddleChar = false;
+          paddleSpace = false;
+          morseNum = 1;
+          return;
+        }
         postDisplayChar(decoded);
+        WebControl::recordCharacter(decoded);
         // \E Echo paddle: rimanda carattere decodificato su Serial e BLE
         LOCK();
         bool echo = echoEnabled;
@@ -5095,13 +5612,15 @@ void printDitDah() {
         if (echo) {
           Serial.print(decoded);
           bleSend(String(decoded));
+          const auto peer = tcpEchoOwner.load();
+          if (peer) TcpK3ng::reply(peer, &decoded, 1);
         }
         // SD Logging paddle (opzionale - commentare se troppo verboso)
-        // sdLogWrite(String("PADDLE: ") + decoded);
         paddleChar = false;
         paddleSpace = true;
         morseNum = 1;
       } else {
+        if (training) Trainer::decoded('?');
         morseNum = 1;  // fuori range, reset
         paddleChar = false;
       }
@@ -5110,8 +5629,14 @@ void printDitDah() {
   // Word space
   else if (paddleSpace && !ditToneFlag && !dahToneFlag) {
     paddleInTime = millis();
-    if ((paddleInTime - paddleOutTime) >= elementL * 7) {
+    if ((paddleInTime - paddleOutTime) >= (training ? Trainer::wordGapMs() : elementL * 7)) {
+      if (training) {
+        Trainer::decoded(' ');
+        paddleSpace = false;
+        return;
+      }
       postDisplayChar(' ');
+      WebControl::recordCharacter(' ');
       paddleSpace = false;
     }
   }
@@ -5119,12 +5644,15 @@ void printDitDah() {
 
 void checkPaddle() {
   // Disabilita paddle in modalità QRSS (troppo lento per uso manuale)
-  if (qrssMode != QRSS_OFF) return;
+  const bool training = Trainer::active();
+  if (!training && qrssMode != QRSS_OFF) return;
   int rawDah = digitalRead(PADDLE_DAH);
   int rawDit = digitalRead(PADDLE_DIT);
   LOCK();
   bool rev = paddleReversed;
   KeyerMode mode = currentMode;
+  if (training) mode = Trainer::straight() ? MANUAL : mode == IAMBIC_A ? IAMBIC_A : IAMBIC_B;
+  if (callMode && mode == AUTO_MODE) mode = IAMBIC_B;
   UNLOCK();
   int dahState = rev ? rawDit : rawDah;
   int ditState = rev ? rawDah : rawDit;
@@ -5132,6 +5660,10 @@ void checkPaddle() {
   switch (mode) {
     case MANUAL:
       if (ditState == LOW && !manual_ON) {
+        if (training && paddleSpace && millis() - paddleOutTime >= Trainer::wordGapMs()) {
+          Trainer::decoded(' ');
+          paddleSpace = false;
+        }
         paddle_morse_On();
         manual_ON = true;
         paddleStartTime = millis();  // inizia misurazione durata elemento
@@ -5141,12 +5673,25 @@ void checkPaddle() {
         manual_ON = false;
         ditToneFlag = false;  // tono finito
         paddleEndTime = millis();
+        const uint32_t previousEnd = paddleOutTime;
         paddleOutTime = paddleEndTime;  // base timing inter-char/word space
         LOCK();
         int dLen = (int)ditLength;
         UNLOCK();
         long dur = (long)(paddleEndTime - paddleStartTime);
-        if (dur < dLen * 2) {
+        if (training) {
+          using TrainerPractice::Mark;
+          const auto mark = Trainer::classifyStraight(unsigned(dur));
+          if (mark == Mark::Bounce) {
+            paddleOutTime = previousEnd;
+            return;
+          }
+          const uint32_t gap = previousEnd && (paddleStartTime - previousEnd < 10000) ?
+              paddleStartTime - previousEnd : 0;
+          Trainer::straightTiming(unsigned(dur), gap, mark == Mark::Dash);
+          morseNum = mark == Mark::Invalid || morseNum >= mySetSize ? mySetSize :
+              (morseNum << 1) + (mark == Mark::Dash);
+        } else if (dur < dLen * 2) {
           morseNum = morseNum << 1;  // DIT: shift left
         } else {
           morseNum = (morseNum << 1) + 1;  // DAH: shift left + 1
@@ -5227,6 +5772,13 @@ static int serialParamInt(const String &s) {
 }
 
 void checkSerial() {
+  if (touchCalActive) {
+    while (Serial.available()) {
+      const int c = Serial.read();
+      if (c == 'R' || c == 'r') touchCalCancelled = true;
+    }
+    return;
+  }
   // Prima leggi da BLE (se abilitato)
   checkSerialBle();
 
@@ -5274,7 +5826,6 @@ void checkSerial() {
               postDisplay(DISP_WPM, v);
               savePreferences();
               Serial.printf("WPM: %d\n", v);
-              sdLogWrite(String("CMD: \\S") + v);  // ← Cambia newSpeed in v
             } else {
               LOCK();
               int v = wpm;
@@ -5295,7 +5846,6 @@ void checkSerial() {
               postDisplay(DISP_FREQ, v);
               savePreferences();
               Serial.printf("Freq: %d Hz\n", v);
-              sdLogWrite(String("CMD: \\F") + v);  // ← Cambia newFreq in v
             } else {
               LOCK();
               int v = audioTone;
@@ -5311,22 +5861,14 @@ void checkSerial() {
             if (param.length() > 0) {
               int v = constrain(serialParamInt(param), 0, 4);
               LOCK();
-              volumeLevel = v;
-              isMuted = (v == 0);
-              switch (v) {
-                case 1: toneVol = toneVol4; break;
-                case 2: toneVol = toneVol3; break;
-                case 3: toneVol = toneVol2; break;
-                case 4: toneVol = toneVol1; break;
-                default: break;
-              }
+              const int level = volumeUiLevel(v);
+              changeVolume(level);
               UNLOCK();
-              postDisplay(DISP_VOL, v);
-              savePreferences();
+              postDisplay(DISP_VOL, level);
               Serial.printf("Vol: %d\n", v);
             } else {
               LOCK();
-              int v = volumeLevel;
+              int v = volumeUiLevel(volumeLevel);
               UNLOCK();
               Serial.printf("Vol: %d\n", v);
             }
@@ -5382,19 +5924,12 @@ void checkSerial() {
             UNLOCK();
             postDisplay(DISP_TUNE, t ? 1 : 0);
             Serial.println(t ? "Tune ON" : "Tune OFF");
-            sdLogWrite("CMD: \\T (TUNE)");
             break;
           }
 
         case 'J':
-          {
-            touchCalReset();
-            Serial.println("\\J - Touch cal reset. Riavvio...");
-            delay(500);
-            ESP.restart();
-            break;
-          }
-
+          touchCalRequested = true;
+          break;
 
         // --- INFO / STATUS ---
         case 'I': sendStatus(); break;
@@ -5457,7 +5992,6 @@ void checkSerial() {
             clearBuffer();
             postDisplay(DISP_CLEAR);
             Serial.println("Buffer cleared");
-            sdLogWrite("CMD: \\C (CLEAR)");
             break;
           }
 
@@ -5472,50 +6006,35 @@ void checkSerial() {
           }
 
         case 'Q':
-          {  // QRSS mode
+          {
             if (param.length() > 0) {
-              int mode = constrain(serialParamInt(param), 0, 30);
-              // Valida: 0=OFF, 3=QRSS3, 6=QRSS6, 10=QRSS10, 30=QRSS30
-              if (mode == 0) {
-                qrssMode = QRSS_OFF;
-              } else if (mode == 3) {
-                qrssMode = QRSS_3;
-              } else if (mode == 6) {
-                qrssMode = QRSS_6;
-              } else if (mode == 10) {
-                qrssMode = QRSS_10;
-              } else if (mode == 30) {
-                qrssMode = QRSS_30;
-              } else {
+              const int mode = constrain(serialParamInt(param), 0, 30);
+              if (mode != 0 && mode != 3 && mode != 6 && mode != 10 && mode != 30) {
                 Serial.println("Invalid QRSS mode (use 0, 3, 6, 10, or 30)");
                 break;
               }
 
-              // Applica timing
-              if (qrssMode != QRSS_OFF) {
-                LOCK();
-                if (wpm > 60) wpm = 20;  // Reset HSCW
-                qrssDitMs = (float)qrssMode * 1000.0f;
-                calculateMorseTiming();
-                UNLOCK();
-                Serial.printf("QRSS%d enabled\n", (int)qrssMode);
-                sdLogWrite(String("CMD: \\Q") + (int)qrssMode);
+              LOCK();
+              if (mode != 0 && wpm > 60) wpm = 20;
+              applyQrssMode(static_cast<QrssMode>(mode));
+              UNLOCK();
+
+              if (mode != 0) {
+                Serial.printf("QRSS%d enabled\n", mode);
               } else {
-                LOCK();
-                calculateMorseTiming();
-                UNLOCK();
                 Serial.println("QRSS disabled");
-                sdLogWrite("CMD: \\Q0 (QRSS off)");
               }
 
-              updateQrssButton();
+              postDisplay(DISP_QRSS);
             } else {
-              // Query status
-              if (qrssMode == QRSS_OFF) {
+              LOCK();
+              const QrssMode mode = qrssMode;
+              const float ditMs = qrssDitMs;
+              UNLOCK();
+              if (mode == QRSS_OFF) {
                 Serial.println("QRSS: OFF");
               } else {
-                Serial.printf("QRSS%d: dit=%.0f ms (%.3f WPM)\n",
-                              (int)qrssMode, qrssDitMs, 1200.0f / qrssDitMs);
+                Serial.printf("QRSS%d: dit=%.0f ms (%.3f WPM)\n", (int)mode, ditMs, 1200.0f / ditMs);
               }
             }
             break;
@@ -5570,7 +6089,6 @@ void checkSerial() {
                   buffer += msg;
                   UNLOCK();
                   Serial.printf("Sending memory %c: %s\n", letter, msg.c_str());
-                  sdLogWrite(String("CMD: \\M") + param + " = " + msg);
                 } else {
                   Serial.printf("Memory %c empty\n", letter);
                 }
@@ -5612,12 +6130,7 @@ void checkSerial() {
                 UNLOCK();
                 Serial.println("Farnsworth DISABLED");
 
-                // Aggiorna UI se esiste
-                if (btnFarnsworth) {
-                  lv_obj_t *label = lv_obj_get_child(btnFarnsworth, 0);
-                  lv_label_set_text(label, "FARNSW: OFF");
-                  lv_obj_set_style_bg_color(btnFarnsworth, lv_color_hex(0x555555), 0);
-                }
+                postDisplay(DISP_FARNSWORTH);
               } else {
                 // Abilita Farnsworth
                 LOCK();
@@ -5633,14 +6146,7 @@ void checkSerial() {
 
                 Serial.printf("Farnsworth ENABLED: effective=%d WPM, chars=%d WPM\n", effectiveWPM, currentWPM);
 
-                // Aggiorna UI se esiste
-                if (btnFarnsworth) {
-                  lv_obj_t *label = lv_obj_get_child(btnFarnsworth, 0);
-                  char buf[32];
-                  sprintf(buf, "FARNSW: %d", effectiveWPM);
-                  lv_label_set_text(label, buf);
-                  lv_obj_set_style_bg_color(btnFarnsworth, lv_color_hex(0x00AA00), 0);
-                }
+                postDisplay(DISP_FARNSWORTH);
               }
             } else {
               // Query current status
@@ -5666,19 +6172,14 @@ void checkSerial() {
             UNLOCK();
             postDisplay(DISP_IAMBIC_MODE, (int32_t)AUTO_MODE);
             Serial.println("Mode: Auto");
-            sdLogWrite("CMD: \\O (AUTO)");
             break;
           }
 
         // --- TX ENABLE/DISABLE (\X) ---
         case 'X':
           {
-            LOCK();
-            txEnabled = !txEnabled;
-            bool tx = txEnabled;
-            UNLOCK();
+            const bool tx = toggleTxEnabled();
             Serial.printf("TX: %s\n", tx ? "ENABLED" : "DISABLED (sidetone only)");
-            sdLogWrite(tx ? "CMD: \\X (TX ON)" : "CMD: \\X (TX OFF)");
             break;
           }
 
@@ -5696,67 +6197,22 @@ void checkSerial() {
         // --- SET GMT OFFSET (\Gn) ---
         case 'G':
           {
-            if (param.length() > 0) {
-              gmtOffsetHours = param.toInt();
-              preferences.begin("cyd-morse", false);
-              preferences.putLong("gmt_off", gmtOffsetHours);
-              preferences.end();
-              Serial.printf("GMT offset: %+d\n", (int)gmtOffsetHours);
-            } else {
-              Serial.printf("GMT offset: %+d\n", (int)gmtOffsetHours);
-            }
+            if (param.length() && !ClockSettings::setOffsetText(param.c_str())) Serial.println("ERR: GMT offset -12..+14");
+            else Serial.printf("GMT offset: %+d\n", ClockSettings::offset());
             break;
           }
-
         case 'Z':
-          {  // Comando Seriale \Z
-            if (param.length() == 14) {
-              // === 1. IMPOSTAZIONE DATA/ORA ===
-              int gg = param.substring(0, 2).toInt();
-              int mm = param.substring(2, 4).toInt();
-              int aa = param.substring(4, 8).toInt();
-              int hh = param.substring(8, 10).toInt();
-              int mi = param.substring(10, 12).toInt();
-              int ss = param.substring(12, 14).toInt();
-
-              if (rtcHardwareFound && ds3231Write(gg, mm, aa, hh, mi, ss)) {
-                Serial.println("[RTC] Data e Ora salvate con successo sul DS3231!");
-              } else {
-                Serial.println("[RTC-ERR] Impossibile scrivere sul DS3231!");
-              }
-
-              struct tm t = { 0 };
-              t.tm_year = aa - 1900;
-              t.tm_mon = mm - 1;
-              t.tm_mday = gg;
-              t.tm_hour = hh;
-              t.tm_min = mi;
-              t.tm_sec = ss;
-              t.tm_isdst = -1;
-
-              time_t t_of_day = mktime(&t);
-              struct timeval tv = { .tv_sec = t_of_day, .tv_usec = 0 };
-              settimeofday(&tv, NULL);
-
-              Serial.printf("OK! Data impostata: %02d/%02d/%04d %02d:%02d:%02d\n", gg, mm, aa, hh, mi, ss);
-              sdLogWrite("Orologio sincronizzato");
-
-            } else if (param.length() == 0) {
-              // === 2. LETTURA RAPIDA ORA HARDWARE (\Z da solo) ===
-              int dd = 0, mo = 0, yy = 0, hh = 0, mi = 0, ss = 0;
-              if (rtcHardwareFound && ds3231Read(dd, mo, yy, hh, mi, ss)) {
-                Serial.printf("[RTC READ]: %02d/%02d/%04d %02d:%02d:%02d\n", dd, mo, yy, hh, mi, ss);
-              } else {
-                Serial.println("[RTC-ERR] Impossibile leggere dal DS3231!");
-              }
-
-            } else {
-              Serial.println("ERR: Usa \\Z (per leggere) oppure \\Z GGMMAAAAHHMMSS (per impostare)");
+          {
+            if (param.length()) Serial.println(ClockSettings::setUtc(param.c_str()));
+            else {
+              int dd, mo, yy, hh, mi, ss;
+              if (rtcHardwareFound && ds3231Read(dd, mo, yy, hh, mi, ss))
+                Serial.printf("[RTC READ]: %02d/%02d/%04d %02d:%02d:%02d UTC\n", dd, mo, yy, hh, mi, ss);
+              else Serial.println("[RTC-ERR] RTC absent or invalid");
             }
             break;
           }
 
-        // --- HELP ---
         case 'H': sendHelp(); break;
 
         default:
@@ -6176,7 +6632,7 @@ void winkeyExecCmd(uint8_t cmd, uint8_t *p, uint8_t n) {
         }
         UNLOCK();
         // Aggiorna UI via queue (thread-safe) invece di chiamate LVGL dirette
-        postDisplay(DISP_FARNSWORTH, farnsworthEnabled ? (int32_t)farnsworthWPM : 0);
+        postDisplay(DISP_FARNSWORTH);
         break;
       }
 
@@ -6224,7 +6680,7 @@ void winkeyExecCmd(uint8_t cmd, uint8_t *p, uint8_t n) {
           }
           calculateMorseTiming();
           UNLOCK();
-          postDisplay(DISP_FARNSWORTH, farnsworthEnabled ? (int32_t)farnsworthWPM : 0);
+          postDisplay(DISP_FARNSWORTH);
         }                    // 11) Farnsworth
         wkPaddleSP = p[11];  // 12) PaddleSP
         {
@@ -6330,10 +6786,16 @@ void checkSerialWinkey() {
   static uint8_t wkParams[16];  // max 15 per Load Defaults
   static uint8_t wkParamIdx = 0;
   static uint8_t wkParamNeed = 0;
+  static uint8_t wkPre = 0xFF;
+  if (Trainer::active()) {
+    wkPre = wkCmd = 0xFF;
+    wkParamIdx = wkParamNeed = 0;
+    for (unsigned i = 0; i < 128 && Serial.available(); ++i) Serial.read();
+    return;
+  }
 
   // ---- Fase PRE-OPEN: accetta solo Admin <00><xx> ----
   if (!winkeyHostOpen) {
-    static uint8_t wkPre = 0xFF;
     while (Serial.available()) {
       uint8_t b = Serial.read();
       if (b == 0x13) {
@@ -6461,14 +6923,105 @@ void checkSerialWinkey() {
 // TASKS
 // ============================================================================
 void morseTask(void *parameter) {
-  Serial.println("MorseTask started Core 1");
+  Serial.println("MorseTask started Core 0");
   vTaskDelay(2000 / portTICK_PERIOD_MS);  // attendi stabilizzazione pin paddle
+  bool trainerInputArmed = false;
+  uint32_t trainerReleasedSince = 0;
   while (true) {
+    using Phase = Trainer::Phase;
+    const Phase trainerPhase = Trainer::phase();
+    if (trainerPhase != Phase::Off) {
+      if (trainerPhase == Phase::Running) {
+        trainerReleasedSince = 0;
+        if (Trainer::resetInput()) {
+          if (ditToneFlag || dahToneFlag || manual_ON) paddle_morse_Off();
+          ditOnFlag = dahOnFlag = ditToneFlag = dahToneFlag = manual_ON = false;
+          ditPaddleFlag = dahPaddleFlag = 0;
+          paddleChar = paddleSpace = false;
+          paddleOutTime = 0;
+          morseNum = 1;
+          trainerInputArmed = false;
+        }
+        if (Trainer::captureEnabled()) {
+          if (paddleIdle()) trainerInputArmed = true;
+          if (trainerInputArmed) {
+            printDitDah();
+            checkPaddle();
+          }
+        } else if (char trainingCharacter = Trainer::queued()) {
+          sendMorseChar(trainingCharacter);
+          Trainer::consumed();
+        }
+      } else {
+        if (ditToneFlag || dahToneFlag || manual_ON) paddle_morse_Off();
+        trainerInputArmed = false;
+        ditOnFlag = dahOnFlag = ditToneFlag = dahToneFlag = manual_ON = false;
+        ditPaddleFlag = dahPaddleFlag = 0;
+        paddleChar = paddleSpace = false;
+        paddleOutTime = 0;
+        morseNum = 1;
+        const bool draining = trainerPhase == Phase::Stopping || trainerPhase == Phase::Closing;
+        const uint32_t now = millis();
+        if (!draining || !paddleIdle()) trainerReleasedSince = 0;
+        else if (!trainerReleasedSince) trainerReleasedSince = now;
+        if (trainerReleasedSince && now - trainerReleasedSince >= 30) {
+          LOCK();
+          buffer = "";
+          tcpMorse = "";
+          tcpMorseOwner = 0;
+          tcpTuneOwner.store(0);
+          isBufferMode = isTuneMode = beaconActive = stopRequested = false;
+          UNLOCK();
+          Trainer::consumed();
+          portENTER_CRITICAL(&rfLock);
+          digitalWrite(MORSE_OUT, LOW);
+          if (trainerPhase == Phase::Stopping) Trainer::stopped();
+          else if (Trainer::serialIsDrained() && paddleIdle()) Trainer::closed();
+          portEXIT_CRITICAL(&rfLock);
+        }
+      }
+      vTaskDelay(pdMS_TO_TICKS(1));
+      continue;
+    }
+    if (callMode) {
+      if (callMode == 1) {
+        checkPaddle();
+        printDitDah();
+      } else if (paddleIdle()) {
+        paddle_morse_Off();
+        LOCK();
+        buffer = "";
+        tcpMorse = "";
+        tcpMorseOwner = 0;
+        tcpTuneOwner.store(0);
+        isBufferMode = false;
+        isTuneMode = beaconActive = false;
+        ditOnFlag = dahOnFlag = ditToneFlag = dahToneFlag = manual_ON = false;
+        ditPaddleFlag = dahPaddleFlag = 0;
+        paddleChar = paddleSpace = false;
+        morseNum = 1;
+        UNLOCK();
+        callInput.store(0);
+        callMode.store(0);
+      }
+      vTaskDelay(pdMS_TO_TICKS(1));
+      continue;
+    }
     LOCK();
     bool beacon = beaconActive;
     bool bufEmpty = (buffer.length() == 0);
     bool tuneOn = isTuneMode;
     UNLOCK();
+
+    const auto tunePeer = tcpTuneOwner.load();
+    if (tunePeer) {
+      if (!tuneOn && tunePeer == TcpK3ng::session() && paddleIdle()) {
+        tuneOn = true;
+      } else {
+        auto expected = tunePeer;
+        if (tcpTuneOwner.compare_exchange_strong(expected, 0) && !tuneOn) postDisplay(DISP_TUNE, 0);
+      }
+    }
 
     // TUNE MODE: attiva tono una sola volta, poi mantieni
     static bool tuneWasOn = false;
@@ -6479,7 +7032,7 @@ void morseTask(void *parameter) {
       dac_cosine_atten_t vol = toneVol;
       int freq = audioTone;
       UNLOCK();
-      digitalWrite(MORSE_OUT, HIGH);  // PTT ON
+      setRfHigh();  // PTT ON
       if (!muted) {
         dac1.outputCW(freq, vol);
         dac1.enable();
@@ -6530,10 +7083,83 @@ void morseTask(void *parameter) {
 // Questo garantisce che lv_timer_handler() giri sempre sullo stesso core
 // dove setup() ha creato tutti gli oggetti LVGL.
 
+bool WebControl::readSnapshot(uint32_t peer, WebControl::Snapshot &data) {
+  if (xSemaphoreTake(xMutex, 0) != pdTRUE) return false;
+  data.wpm = wpm;
+  data.freq = audioTone;
+  data.volume = volumeUiLevel(volumeLevel);
+  data.ratio = lroundf(dahRatio * 100);
+  data.weight = lroundf(spacing_Weight * 100);
+  data.mode = currentMode == IAMBIC_A ? 'A' : currentMode == IAMBIC_B ? 'B' :
+              currentMode == MANUAL ? 'K' : 'O';
+  data.key = digitalRead(MORSE_OUT) == HIGH;
+  data.cw = data.key || cwOutputActive.load(std::memory_order_relaxed) || morseBufferBusy.load();
+  data.tx = txEnabled;
+  data.muted = isMuted;
+  data.localQueued = buffer.length();
+  data.webQueued = tcpMorseOwner == peer ? tcpMorse.length() : 0;
+  UNLOCK();
+  return true;
+}
+
+static bool processWebCommand(const WebControl::Command &command) {
+  if (Trainer::active()) return false;
+  const uint32_t peer = command.peer;
+  if (WebControl::session() != peer) return false;
+  switch (command.type) {
+    case 't':
+      return enqueueTcpMorse(peer, String(command.text));
+    case 'c': {
+      LOCK();
+      if (tcpMorseOwner == peer) tcpMorse = "";
+      UNLOCK();
+      return WebControl::session() == peer;
+    }
+    case 'q': case 'n': case 'h': case 'i': case 'a': case 'z': {
+      LOCK();
+      const String &saved = command.type == 'q' ? cqMessage : command.type == 'n' ? nameMessage :
+                            command.type == 'h' ? qthMessage : command.type == 'z' ? rstMessage : antRigMessage;
+      String text = saved;
+      UNLOCK();
+      return text.length() && enqueueTcpMorse(peer, text);
+    }
+    case 'm':
+      processK3ngLine(String("\\") + command.text[0], peer);
+      return true;
+    case 'w': case 'f': case 'v': case 'r': case 's': {
+      const char op = command.type == 'w' ? 'S' : command.type == 'f' ? 'F' :
+                      command.type == 'v' ? 'L' : command.type == 'r' ? 'R' : 'W';
+      processK3ngLine(String("\\") + op + command.text, peer);
+      return true;
+    }
+    default: return false;
+  }
+}
+
 void serialTask(void *parameter) {
   Serial.println("SerialTask started Core 0");
   while (true) {
-    checkSerial();
+    portENTER_CRITICAL(&rfLock);
+    const bool trainer = Trainer::active();
+    trainerSerialBusy = !trainer;
+    portEXIT_CRITICAL(&rfLock);
+    if (trainer) {
+      checkSerialBle();
+      checkSerialWinkey();
+    } else {
+      checkSerial();
+    }
+    if (!touchCalActive) {
+      static char line[TcpK3ng::LineLimit + 1];
+      uint32_t peer;
+      if (TcpK3ng::readLine(line, peer)) processK3ngLine(String(line), peer);
+      WebControl::Command command;
+      if (WebControl::take(command)) WebControl::complete(command, processWebCommand(command));
+    }
+    portENTER_CRITICAL(&rfLock);
+    trainerSerialBusy = false;
+    if (trainer && !Serial.available()) Trainer::serialDrained();
+    portEXIT_CRITICAL(&rfLock);
     vTaskDelay(1 / portTICK_PERIOD_MS);
   }
 }
@@ -6558,8 +7184,14 @@ String getModeName() {
   }
 }
 
+// Read with the timing state locked.
+static bool farnsworthActive() {
+  return farnsworthEnabled && qrssMode == QRSS_OFF && farnsworthWPM >= 5 && farnsworthWPM < wpm;
+}
+
 void calculateMorseTiming() {
   // Chiamata con LOCK già tenuto dall'esterno
+  displayRefreshPending.fetch_or(REFRESH_FARNSWORTH, std::memory_order_relaxed);
 
   // PRIORITÀ 1: QRSS (modalità ultra-lenta)
   if (qrssMode != QRSS_OFF) {
@@ -6577,31 +7209,18 @@ void calculateMorseTiming() {
     return;
   }
 
-  // PRIORITÀ 2: FARNSWORTH (caratteri veloci, spazi lenti)
-  if (farnsworthEnabled && farnsworthWPM < wpm) {
-    ditLength = 1200.0f / wpm;
-    dahLength = ditLength * dahRatio;
-    elemSpace = ditLength * spacing_Weight;
-
-    float slowDit = 1200.0f / farnsworthWPM;
-    charSpace = slowDit * 3.0f * spacing_Weight;
-    wordSpace_ = slowDit * 7.0f * spacing_Weight;
-
-    //Serial.printf("Timing FARNSWORTH: char=%d WPM, spacing=%d WPM\n", wpm, farnsworthWPM);
-    //Serial.printf("  dit=%.0f dah=%.0f el=%.0f ch=%.0f wrd=%.0f\n",
-    //               ditLength, dahLength, elemSpace, charSpace, wordSpace_);
-    return;
-  }
-
-  // PRIORITÀ 3: NORMALE o HSCW (timing standard WPM)
   ditLength = 1200.0f / wpm;
   dahLength = ditLength * dahRatio;
   charSpace = ditLength * 3.0f * spacing_Weight;
   elemSpace = ditLength * spacing_Weight;
   wordSpace_ = ditLength * 7.0f * spacing_Weight;
 
-  //Serial.printf("Timing: dit=%.0f dah=%.0f el=%.0f ch=%.0f wrd=%.0f\n",
-  //              ditLength, dahLength, elemSpace, charSpace, wordSpace_);
+  if (farnsworthActive()) {
+    const auto spacing = MorseSpacing::weightedParisGaps(
+        farnsworthWPM, (int)ditLength, (int)dahLength, (int)elemSpace, charSpace / 3.0f);
+    charSpace = spacing.character;
+    wordSpace_ = spacing.word;
+  }
 }
 
 int calculateDitDuration() {
@@ -6615,55 +7234,130 @@ int calculateDitDuration() {
 void updateClockLVGL() {
   if (ui_LabelClock == NULL) return;
 
-  time_t ora = time(NULL);
-  struct tm *t = localtime(&ora);
-
   char buf[64];
-  // Formato: Data con Anno a 4 cifre (Azzurro), Ora (Giallo)
-  sprintf(buf, "#ADD8E6 %02d/%02d/%04d#\n#FFFF00 %02d:%02d:%02d#",
-          t->tm_mday, t->tm_mon + 1, t->tm_year + 1900,
-          t->tm_hour, t->tm_min, t->tm_sec);
-
+  ClockSettings::formatDisplay(buf, sizeof(buf));
   lv_label_set_text(ui_LabelClock, buf);
   lv_label_set_recolor(ui_LabelClock, true);
+  lv_obj_set_style_border_color(ui_LabelClock,
+      lv_color_hex(time(nullptr) >= 1577836800 ? 0x00FF7F : 0xFF4500), 0);
+  ClockSettings::refresh();
 
-  // Se sincronizzato, bordo VERDE SMERALDO, altrimenti ROSSO
-  if (t->tm_year + 1900 > 1970) {
-    lv_obj_set_style_border_color(ui_LabelClock, lv_color_hex(0x00FF7F), 0);
-  } else {
-    lv_obj_set_style_border_color(ui_LabelClock, lv_color_hex(0xFF4500), 0);
-  }
 }
 // ============================================================================
 // MAIN LOOP LVGL gira qui, su Core 1 garantito da Arduino framework
 // Questo e l'unico posto sicuro per lv_timer_handler() e processDisplayQueue()
 // perché setup() crea tutti gli oggetti LVGL su Core 1 (loopTask Arduino)
 // ============================================================================
+#if WIFI_PREP_DIAGNOSTICS
+static void reportDiagnostics() {
+  static uint32_t lastReport = 0;
+  static uint32_t lastAttempt = 0;
+  const uint32_t now = millis();
+  if (winkeyMode || now - lastReport < 60000 || now - lastAttempt < 1000) return;
+  lastAttempt = now;
+  if (Serial.available() || digitalRead(MORSE_OUT) == HIGH) return;
+  if (xSemaphoreTake(xMutex, 0) != pdTRUE) return;
+  const bool busy = buffer.length() != 0 || isTuneMode;
+  UNLOCK();
+  if (busy) return;
+
+  char line[128];
+  const int length = snprintf(
+    line, sizeof(line), "[DIAG] heap=%lu min=%lu maxInt=%lu stack=%lu/%lu/%lu/%lu drop=%lu/%lu alloc=%lu\n",
+    (unsigned long)ESP.getFreeHeap(),
+    (unsigned long)ESP.getMinFreeHeap(),
+    (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+    (unsigned long)uxTaskGetStackHighWaterMark(morseTaskHandle),
+    (unsigned long)uxTaskGetStackHighWaterMark(serialTaskHandle),
+    (unsigned long)uxTaskGetStackHighWaterMark(NULL),
+    (unsigned long)diagBleStack.load(std::memory_order_relaxed),
+    (unsigned long)diagDisplayDrops.load(std::memory_order_relaxed),
+    (unsigned long)diagBleDrops.load(std::memory_order_relaxed),
+    (unsigned long)diagAllocFailures.load(std::memory_order_relaxed));
+  if (length > 0 && length < (int)sizeof(line) && Serial.availableForWrite() >= length) {
+    Serial.write(reinterpret_cast<const uint8_t *>(line), length);
+    lastReport = now;
+  }
+}
+#endif
+
 void loop() {
+  if (!appReady) {
+    delay(1000);
+    return;
+  }
 
   // ===============================
   // BLE deferred operations (SAFE)
   // ===============================
-  if (bleUiUpdatePending) {
-    bleUiUpdatePending = false;
-    updateBleButton();
-  }
+  if (bleUiUpdatePending.exchange(false)) updateBleButton();
 
-  if (bleLogEnabledPending) {
-    bleLogEnabledPending = false;
-    sdLogWrite("BLE enabled");
-  }
 
-  if (bleLogDisabledPending) {
-    bleLogDisabledPending = false;
-    sdLogWrite("BLE disabled");
+  if (bleSetupStarted && !bleSetupFailed && !radioRestartPending()) {
+    if (bleSetupDone && !bleEnabled) {
+      bleInit();
+    } else if (!bleSetupDone && millis() - bleSetupStartedAt >= 10000) {
+      // Il wrapper NimBLE puo restare in attesa della sincronizzazione.
+      // Lasciamo il task isolato fino al prossimo riavvio controllato.
+      logBleHeap("sync_timeout", 0);
+      cw_nimble_trace_dump(!winkeyMode);
+      bleSetupFailed = true;
+      bleUiUpdatePending = true;
+    }
+  }
+  static bool advertisePending = false;
+  static uint32_t advertiseAt = 0;
+  if (bleReadvertise.exchange(false)) {
+    advertiseAt = millis() + 2000;
+    advertisePending = true;
+  }
+  if (advertisePending && static_cast<int32_t>(millis() - advertiseAt) >= 0) {
+    advertisePending = false;
+    if (bleEnabled && !bleClientConnected && !radioRestartPending()) {
+      logBleHeap("readvertising", NimBLEDevice::startAdvertising());
+    }
   }
 
   processDisplayQueue();  // consuma messaggi da morseTask
   lv_timer_handler();     // LVGL ridisegna e processa touch
+  Trainer::poll();
+  QsoLocal::poll();
+  wifiStaLoop(!winkeyMode);
+  const uint32_t networkAddress = wifiStaTcpAddress();
+  WebControl::poll(networkAddress, !winkeyMode);
+  if (!winkeyMode) {
+    static unsigned previousRadio = 0;
+    const unsigned radio = bleEnabled ? 3 : WebControl::service() == WebControl::Service::Ready ? 2 :
+                           networkAddress ? 1 : 0;
+    if (radio != previousRadio) {
+      previousRadio = radio;
+      const char *const phases[] = {"RADIO OFF", "WIFI", "WEB", "BLE"};
+      reportO1Memory(phases[radio]);
+    }
+  }
+  TcpK3ng::poll(WebControl::busy() || Trainer::active() ? 0 : networkAddress);
+  persistVolume();
+  if (!radioRestartPending() && touchCalRequested.exchange(false)) {
+    TcpK3ng::poll(0);
+    WebControl::poll(0, !winkeyMode);
+    touchCalCancelled = false;
+    touchCalActive = true;
+    runTouchCalibration();
+    touchCalActive = false;
+    lv_obj_invalidate(lv_scr_act());
+  }
+
+  if (sdTxtListDirty.load() && !sdPopup && !adminSdBusy && sdState == SD_IDLE && !Trainer::active()) {
+    static uint32_t lastRefresh = 0;
+    if (millis() - lastRefresh >= 500) {
+      lastRefresh = millis();
+      if (sdTxtListDirty.exchange(false) && !sdScanFiles()) sdTxtListDirty.store(true);
+    }
+  }
 
   // SD Player: inietta prossimo carattere nel buffer morse quando in play
   sdPlayerTask();
+  serviceRadioRestart();
 
   // Aggiorna label freq/vol/wpm nel tab SD ogni 2 secondi
   static uint32_t lastSdInfoMs = 0;
@@ -6677,5 +7371,8 @@ void loop() {
     lastClockUpdate = millis();
     updateClockLVGL();
   }
+#if WIFI_PREP_DIAGNOSTICS
+  reportDiagnostics();
+#endif
   delay(5);  // 5ms valore raccomandato LVGL
 }
