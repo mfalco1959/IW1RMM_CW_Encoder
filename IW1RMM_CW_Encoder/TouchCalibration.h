@@ -40,3 +40,23 @@ inline bool extrapolateTouch(const int (&x)[4], const int (&y)[4], int w, int h,
   result = candidate;
   return true;
 }
+
+// Calibrations saved before v7.8.0 hold the raw readings taken at the
+// crosses, `margin` px inside the edges, as if they were the edges. Extend
+// them to the true edges with the same mapping as extrapolateTouch().
+inline bool extrapolateLegacyTouch(const TouchBounds &in, int w, int h, int margin,
+                                   TouchBounds &result) {
+  if (margin <= 0 || w <= 2LL * margin || h <= 2LL * margin) return false;
+  auto axis = [margin](int32_t low, int32_t high, int size, int32_t &outLow, int32_t &outHigh) {
+    const int64_t den = int64_t(size) - 2LL * margin;
+    const int64_t ext = ((int64_t(high) - low) * margin + den / 2) / den;
+    outLow = int32_t(low - ext);
+    outHigh = int32_t(high + ext);
+  };
+  TouchBounds candidate{};
+  axis(in.xmin, in.xmax, w, candidate.xmin, candidate.xmax);
+  axis(in.ymin, in.ymax, h, candidate.ymin, candidate.ymax);
+  if (!touchBoundsValid(candidate)) return false;
+  result = candidate;
+  return true;
+}
