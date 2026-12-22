@@ -1373,14 +1373,27 @@ bool touchCalLoad(int &xmin, int &xmax, int &ymin, int &ymax) {
   Preferences p;
   if (!p.begin("touch_cal", true)) return false;
   TouchBounds bounds{};
+  bool legacy = false;
   if (p.getBytesLength("bounds") != sizeof(bounds) ||
       p.getBytes("bounds", &bounds, sizeof(bounds)) != sizeof(bounds) ||
       !touchBoundsValid(bounds)) {
     if (!p.getBool("calibrated", false)) return false;
     bounds = {p.getInt("x_min", 220), p.getInt("x_max", 3730),
               p.getInt("y_min", 387), p.getInt("y_max", 3763)};
+    // Pre-v7.8.0 values were measured at the crosses (20 px inside the
+    // edges) and stretch every touch: extend them to the true edges.
+    // "edge_fix" marks values that were already corrected.
+    TouchBounds fixed{};
+    if (!p.getBool("edge_fix", false) &&
+        extrapolateLegacyTouch(bounds, screenWidth, screenHeight, 20, fixed))
+      bounds = fixed;
     if (!touchBoundsValid(bounds)) return false;
+    legacy = true;
   }
+  p.end();
+  // Convert once: store in the v7.8.0 format so this runs only on first boot.
+  if (legacy && touchCalSave(bounds.xmin, bounds.xmax, bounds.ymin, bounds.ymax))
+    Serial.println("TouchCal: legacy calibration converted to screen edges");
   xmin = bounds.xmin;
   xmax = bounds.xmax;
   ymin = bounds.ymin;
