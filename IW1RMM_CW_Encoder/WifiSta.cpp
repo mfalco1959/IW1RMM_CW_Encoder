@@ -1029,6 +1029,9 @@ lv_obj_t *createEditorKeyboard(lv_obj_t *parent, lv_obj_t *textarea, lv_keyboard
   lv_obj_set_style_border_width(kb, 1, LV_PART_ITEMS);
   lv_keyboard_set_textarea(kb, textarea);
   lv_keyboard_set_mode(kb, mode);
+  // LVGL draws the cursor only on a focused textarea
+  lv_obj_add_state(textarea, LV_STATE_FOCUSED);
+  lv_textarea_set_cursor_pos(textarea, LV_TEXTAREA_CURSOR_LAST);
   return kb;
 }
 
