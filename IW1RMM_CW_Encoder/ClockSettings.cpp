@@ -97,6 +97,9 @@ void openManual(lv_event_t *) {
   lv_obj_set_size(kb,320,112); lv_obj_align(kb,LV_ALIGN_BOTTOM_MID,0,0);
   lv_keyboard_set_mode(kb,LV_KEYBOARD_MODE_NUMBER);
   lv_keyboard_set_textarea(kb,entry);
+  // LVGL draws the cursor only on a focused textarea
+  lv_obj_add_state(entry, LV_STATE_FOCUSED);
+  lv_textarea_set_cursor_pos(entry, LV_TEXTAREA_CURSOR_LAST);
   // Explicit SAVE/BACK are the only commit/close actions.
 }
 void openSettings(lv_event_t *e) {
