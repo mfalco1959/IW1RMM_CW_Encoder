@@ -121,6 +121,7 @@ DacESP32 dac1(GPIO_NUM_26);
 #define PREF_BEACON_INT "bcnint"
 #define PREF_WPM "wpm"
 #define PREF_VOL "vol"
+#define PREF_PROTO "winkey"  // true = modalita' Winkey, false = K3NG (default)
 #define PREF_FREQ "freq"
 // Prefisso chiavi NVS per memorie K3NG A-Z
 // La chiave sarà "mem_A", "mem_B", ... "mem_Z"
@@ -300,6 +301,24 @@ int volumeLevel = 2;
 dac_cosine_atten_t toneVol = toneVol2;
 bool isMuted = false;
 static std::atomic<bool> winkeyMode{false};  // Serial binaria in modalita WinKey
+
+// ============================================================================
+// SERIAL GATE: le stampe di debug/console passano da "dbg" invece che da Serial.
+// In modalita' WINKEY la seriale trasporta SOLO byte di protocollo binario: qualsiasi
+// testo di debug ("WPM: 20", "<AR>", ecc.) verrebbe interpretato dall'host come echo di
+// caratteri trasmessi e farebbe perdere il sincronismo. In modalita' K3NG e' trasparente.
+// ============================================================================
+class SerialGate : public Print {
+public:
+  using Print::write;
+  size_t write(uint8_t c) override {
+    return winkeyMode ? 1 : Serial.write(c);
+  }
+  size_t write(const uint8_t *b, size_t n) override {
+    return winkeyMode ? n : Serial.write(b, n);
+  }
+};
+static SerialGate dbg;
 static std::atomic<bool> volumeDirty{false};
 static int savedVolume = 2;
 
@@ -328,7 +347,7 @@ static void persistVolume() {
   if (nvs.begin("cyd-morse", false) && nvs.putInt(PREF_VOL, level) == sizeof(int32_t)) {
     savedVolume = level;
   } else {
-    if (!winkeyMode) Serial.println("VOL: NVS save failed");
+    if (!winkeyMode) dbg.println("VOL: NVS save failed");
   }
 }
 
@@ -617,7 +636,7 @@ String k3ngMem[NUM_MEM];  // k3ngMem[0]=A ... k3ngMem[25]=Z
 // WINKEY WK3 PROTOCOL - variabili globali
 // ============================================================================
 
-bool winkeyHostOpen = false;         // Winkey handshake completato
+volatile bool winkeyHostOpen = false;  // Winkey handshake completato
 uint8_t winkeyVersion = 0x23;        // Version byte WK2 (0x23 = rev 2.3)
 uint8_t winkeyModeReg = 0x00;        // Mode register (Iambic B = 0x00 per spec WK3)
 uint8_t winkeyStatusByte = 0xC0;     // Status byte corrente (0xC0=idle, tag MSB=110)
@@ -648,6 +667,17 @@ bool echoEnabled = false;  // \E — Echo paddle chars to Serial/BLE
 #define WINKEY_BUF_SIZE 120
 uint8_t winkeyBuf[WINKEY_BUF_SIZE];
 int winkeyBufLen = 0;
+// Winkey: stato condiviso tra serialTask (parser) e morseTask (trasmissione)
+volatile bool wkTxBusy = false;          // morseTask sta trasmettendo qualcosa dal buffer
+volatile bool wkAbort = false;           // interrompe wait/key buffered (clear buffer, break-in)
+volatile bool wkPaused = false;          // comando 0x06 Pause
+volatile bool wkSending = false;         // flag BUSY dello status byte
+volatile bool wkBreakinPending = false;  // paddle ha interrotto la trasmissione da seriale
+volatile bool wkTimeWait = false;        // flag WAIT dello status byte (comando Wait in corso)
+volatile bool wkXoff = false;            // ultimo stato XOFF notificato all'host
+bool wkBufferedSpeed = false;            // un cambio velocita' buffered e' attivo
+int wkLastUnbufferedWpm = 0;             // velocita' "di base" impostata con 0x02/0x0C
+bool wkHighBaud = false;                 // Admin 17 (9600) attivo
 
 bool contestMode = false;
 bool contestActive = false;
@@ -838,6 +868,13 @@ void addToBuffer(String);
 void clearBuffer();
 void sendFromBuffer();
 void sendMorseChar(char);
+void updateProtocolButton();
+void sendMerged(char a, char b);
+int winkeyTokenLen(uint8_t tok);
+void winkeyRunToken(const uint8_t *t);
+void winkeyEchoChar(char c);
+void winkeyPaddleBreakIn();
+static void wkWrite(uint8_t b);
 void morseToneOn(int ms);
 void morseToneOff(int ms);
 void checkPaddle();
@@ -904,6 +941,51 @@ static inline void morseDelay(uint32_t ms) {
     vTaskDelay(1 / portTICK_PERIOD_MS);  // cede CPU ogni 1ms, non spreca Core 0
   }
 }
+// ---------- WinKey over BLE: byte-safe RX/TX rings ----------
+#define WK_BLE_RX_SIZE 512
+#define WK_BLE_TX_SIZE 512
+static uint8_t wkBleRx[WK_BLE_RX_SIZE];
+static volatile uint16_t wkBleRxHead = 0, wkBleRxTail = 0;  // callback BLE scrive, serialTask legge
+static uint8_t wkBleTx[WK_BLE_TX_SIZE];
+static volatile uint16_t wkBleTxHead = 0, wkBleTxTail = 0;  // serialTask/morseTask scrivono, serialTask svuota
+static portMUX_TYPE wkBleTxMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool wkFromBle = false;  // l'ultimo byte ricevuto arrivava da BLE -> rispondi su BLE
+volatile bool wkBleDisconnectPending = false;
+
+static void wkBleRxPush(uint8_t b) {
+  uint16_t next = (wkBleRxHead + 1) % WK_BLE_RX_SIZE;
+  if (next == wkBleRxTail) return;  // pieno: scarta
+  wkBleRx[wkBleRxHead] = b;
+  wkBleRxHead = next;
+}
+
+static void wkBleTxPush(uint8_t b) {
+  portENTER_CRITICAL(&wkBleTxMux);
+  uint16_t next = (wkBleTxHead + 1) % WK_BLE_TX_SIZE;
+  if (next != wkBleTxTail) {
+    wkBleTx[wkBleTxHead] = b;
+    wkBleTxHead = next;
+  }
+  portEXIT_CRITICAL(&wkBleTxMux);
+}
+
+// Un chunk da max 20 byte per chiamata; richiamata ad ogni ciclo di serialTask.
+// NimBLE: notify(dati, lunghezza, connHandle) verso il peer che ha attivato le notifiche.
+static void wkBleTxFlush() {
+  const uint16_t peer = bleNotifyPeer.load();
+  if (!bleEnabled || !bleClientConnected || !bleTxCharacteristic || peer == BLE_HS_CONN_HANDLE_NONE) {
+    wkBleTxTail = wkBleTxHead;  // nessun client in ascolto: butta via
+    return;
+  }
+  uint8_t chunk[20];
+  size_t n = 0;
+  while (wkBleTxTail != wkBleTxHead && n < sizeof(chunk)) {
+    chunk[n++] = wkBleTx[wkBleTxTail];
+    wkBleTxTail = (wkBleTxTail + 1) % WK_BLE_TX_SIZE;
+  }
+  if (n) bleTxCharacteristic->notify(chunk, n, peer);
+}
+
 // ============================================================================
 // BLE CALLBACKS
 // ============================================================================
@@ -913,12 +995,13 @@ class MyServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *, NimBLEConnInfo &) override {
     bleClientConnected = true;
     bleUiUpdatePending = true;
-    if (!winkeyMode) Serial.println("BLE: Client connected");
+    if (!winkeyMode) dbg.println("BLE: Client connected");
   }
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override {
     bleNotifyPeer = BLE_HS_CONN_HANDLE_NONE;
     bleClientConnected = false;
     bleUiUpdatePending = true;
+    if (winkeyMode) wkBleDisconnectPending = true;  // host BLE sparito = Host Close implicito
     if (bleEnabled) bleReadvertise = true;
   }
 };
@@ -936,6 +1019,10 @@ class MyCallbacks : public NimBLECharacteristicCallbacks {
     const auto &value = pCharacteristic->getValue<const NimBLEAttValue &>();
     const uint8_t *data = value.data();
     const size_t length = value.size();
+    if (winkeyMode) {  // WinKey: protocollo binario, i byte 0x00 sono validi (niente troncamento)
+      for (size_t i = 0; i < length; ++i) wkBleRxPush(data[i]);
+      return;
+    }
     for (size_t i = 0; i < length && data[i] != 0; ++i) {
       const uint8_t c = data[i];
       if (!discardLine) {
@@ -1047,7 +1134,7 @@ static bool reportO1Memory(const char *phase) {
   const bool valid = lv_mem_test() == LV_RES_OK;
   lv_mem_monitor_t pool{};
   lv_mem_monitor(&pool);
-  Serial.printf("[O1] %s reset=%d pool=%u free=%u largest=%u frag=%u%% check=%s heap=%u block=%u\n",
+  dbg.printf("[O1] %s reset=%d pool=%u free=%u largest=%u frag=%u%% check=%s heap=%u block=%u\n",
       phase, int(esp_reset_reason()), unsigned(pool.total_size), unsigned(pool.free_size), unsigned(pool.free_biggest_size),
       unsigned(pool.frag_pct), valid ? "OK" : "ERROR",
       unsigned(heap_caps_get_free_size(caps)), unsigned(heap_caps_get_largest_free_block(caps)));
@@ -1072,10 +1159,10 @@ void setup() {
   if (!drawPixels) {
     pinMode(MORSE_OUT, OUTPUT);
     digitalWrite(MORSE_OUT, LOW);
-    Serial.printf("INIT ERROR: TFT DMA %u B, KEY OFF\n", unsigned(tftBytes));
+    dbg.printf("INIT ERROR: TFT DMA %u B, KEY OFF\n", unsigned(tftBytes));
     return;
   }
-  Serial.printf("[TFT] DMA %u B heap=%u->%u\n", unsigned(tftBytes), tftHeapBefore,
+  dbg.printf("[TFT] DMA %u B heap=%u->%u\n", unsigned(tftBytes), tftHeapBefore,
       unsigned(heap_caps_get_free_size(tftCaps)));
   constexpr uint32_t poolCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
   constexpr size_t poolSizes[] = {64 * 1024, 56 * 1024, 48 * 1024};
@@ -1094,17 +1181,17 @@ void setup() {
     pinMode(MORSE_OUT, OUTPUT);
     digitalWrite(MORSE_OUT, LOW);
     heap_caps_free(drawPixels);
-    Serial.printf("INIT ERROR: LVGL pool, KEY OFF heap=%u block=%u\n",
+    dbg.printf("INIT ERROR: LVGL pool, KEY OFF heap=%u block=%u\n",
         poolFreeBefore, poolBlockBefore);
     return;
   }
-  Serial.printf("[O1] ALLOC pool=%u reset=%d heap=%u->%u block=%u->%u\n",
+  dbg.printf("[O1] ALLOC pool=%u reset=%d heap=%u->%u block=%u->%u\n",
       unsigned(poolBytes), int(esp_reset_reason()), poolFreeBefore,
       unsigned(heap_caps_get_free_size(poolCaps)), poolBlockBefore,
       unsigned(heap_caps_get_largest_free_block(poolCaps)));
 #if WIFI_PREP_DIAGNOSTICS
   const esp_err_t allocHook = heap_caps_register_failed_alloc_callback(onAllocationFailure);
-  Serial.printf("[DIAG] reset=%d heap_hook=%d\n", (int)esp_reset_reason(), (int)allocHook);
+  dbg.printf("[DIAG] reset=%d heap_hook=%d\n", (int)esp_reset_reason(), (int)allocHook);
 #endif
   //nvs_flash_erase(); // decommentare per clean NVS one shot
   //nvs_flash_init();// decommentare per clean NVS one shot
@@ -1117,18 +1204,18 @@ void setup() {
   SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
   if (SD.begin(SD_CS)) {
     sdAvailable = true;
-    Serial.println("SD Card OK");
+    dbg.println("SD Card OK");
     bleSend("SD Card OK\n");
   } else {
     sdAvailable = false;
-    Serial.println("SD card unavailable");
+    dbg.println("SD card unavailable");
     bleSend("SD card unavailable\n");
   }
 
 
 
   // Test minimale del bus I2C per RTC
-  Serial.println("[RTC] Avvio I2C su GPIO 16/17...");
+  dbg.println("[RTC] Avvio I2C su GPIO 16/17...");
   rtcMutex = xSemaphoreCreateMutex();
   Wire.begin(16, 17);
   Wire.setClock(100000);
@@ -1138,19 +1225,19 @@ void setup() {
   Wire.beginTransmission(DS3231_I2C_ADDRESS);
   if (Wire.endTransmission() == 0) {
     rtcHardwareFound = true;
-    Serial.println("[RTC] Hardware DS3231 trovato sul bus I2C!");
+    dbg.println("[RTC] Hardware DS3231 trovato sul bus I2C!");
 
     int dd = 0, mo = 0, yy = 0, hh = 0, mi = 0, ss = 0;
-    Serial.println("[RTC-BOOT] Tentativo di lettura orario dal DS3231...");
+    dbg.println("[RTC-BOOT] Tentativo di lettura orario dal DS3231...");
 
     const bool rtcRead = ds3231Read(dd, mo, yy, hh, mi, ss);
     if (esp_reset_reason() == ESP_RST_SW && time(nullptr) >= 1577836800) {
-      Serial.println("[RTC-BOOT] Orologio interno conservato");
+      dbg.println("[RTC-BOOT] Orologio interno conservato");
     } else if (rtcRead) {
       // Normalizzazione anno: garantisce che yy sia a 4 cifre (es. 2026)
       if (yy < 100) yy += 2000;
 
-      Serial.printf("[RTC-BOOT-OK] Data letta: %02d/%02d/%04d %02d:%02d:%02d\n", dd, mo, yy, hh, mi, ss);
+      dbg.printf("[RTC-BOOT-OK] Data letta: %02d/%02d/%04d %02d:%02d:%02d\n", dd, mo, yy, hh, mi, ss);
 
       // Aggiorna l'orologio interno dell'ESP32
       int64_t seconds;
@@ -1158,16 +1245,16 @@ void setup() {
         const time_t epoch = static_cast<time_t>(seconds);
         struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
         settimeofday(&tv, NULL);
-        Serial.println("[RTC-BOOT-OK] Orologio di sistema sincronizzato con successo!");
+        dbg.println("[RTC-BOOT-OK] Orologio di sistema sincronizzato con successo!");
       } else {
-        Serial.println("[RTC-BOOT-ERR] Errore calcolo Epoch dal valore letto!");
+        dbg.println("[RTC-BOOT-ERR] Errore calcolo Epoch dal valore letto!");
       }
     } else {
-      Serial.println("[RTC-BOOT-ERR] ds3231Read() ha restituito FALSE!");
+      dbg.println("[RTC-BOOT-ERR] ds3231Read() ha restituito FALSE!");
     }
   } else {
     rtcHardwareFound = false;
-    Serial.println("[RTC-ERR] DS3231 non risponde o bus libero.");
+    dbg.println("[RTC-ERR] DS3231 non risponde o bus libero.");
   }
   if (savedEpoch >= 1577836800 && time(nullptr) < 1577836800) {
     const timeval tv{savedEpoch, 0};
@@ -1175,9 +1262,9 @@ void setup() {
   }
 
 
-  Serial.println("\n\n=================================");
-  Serial.println(TITLE + " " + VERSION);
-  Serial.println("=================================");
+  dbg.println("\n\n=================================");
+  dbg.println(TITLE + " " + VERSION);
+  dbg.println("=================================");
   bleSend("\n\n=================================\n");
   bleSend(TITLE + " " + VERSION + "\n");
   bleSend("=================================\n");
@@ -1188,40 +1275,44 @@ void setup() {
   displayQueue = xQueueCreate(64, sizeof(DisplayMsg));
   const bool resourcesReady = xMutex && sdMutex && displayQueue;
 #if WIFI_PREP_DIAGNOSTICS
-  Serial.printf("[DIAG] mutex_state=%d mutex_sd=%d queue_display=%d\n",
+  dbg.printf("[DIAG] mutex_state=%d mutex_sd=%d queue_display=%d\n",
                 xMutex != NULL, sdMutex != NULL, displayQueue != NULL);
 #endif
   if (!resourcesReady) {
     pinMode(MORSE_OUT, OUTPUT);
     digitalWrite(MORSE_OUT, LOW);
-    Serial.println("INIT ERROR: FreeRTOS resources");
+    dbg.println("INIT ERROR: FreeRTOS resources");
     return;
   }
 
-  Serial.println("Step 1: Preferences...");
+  dbg.println("Step 1: Preferences...");
   bleSend("Step 1: Preferences...\n");
 
   preferences.begin("cyd-morse", false);
   loadPreferences();
   preferences.end();
+  if (winkeyMode) {  // ultima modalita' = Winkey: seriale subito a 1200 baud
+    Serial.flush();
+    Serial.begin(1200);
+  }
   ClockSettings::load();
-  Serial.println("Step 2: Pins...");
+  dbg.println("Step 2: Pins...");
   bleSend("Step 2: Pins...\n");
   if (!setupPins()) return;
 
-  Serial.println("Step 3: LVGL...");
+  dbg.println("Step 3: LVGL...");
   bleSend("Step 3: LVGL...\n");
   setupLVGL(drawPixels);
 
-  Serial.println("Step 4: Touch...");
+  dbg.println("Step 4: Touch...");
   bleSend("Step 4: Touch...\n");
   setupTouch();
 
-  Serial.println("Step 5: Timer...");
+  dbg.println("Step 5: Timer...");
   bleSend("Step 5: Timer...\n");
   setupTimer();
 
-  Serial.println("Step 6: UI...");
+  dbg.println("Step 6: UI...");
   bleSend("Step 6: UI...\n");
   ledTxCircle1 = NULL;
   ledTxCircle2 = NULL;
@@ -1242,10 +1333,10 @@ void setup() {
 
   // Ticker inizializzato: stringBuf_L3/L2/L1 vuote, label mostrano "Ready"
 
-  Serial.println("Step 7: Tasks...");
+  dbg.println("Step 7: Tasks...");
   if (!setupTasks()) return;
-  if (!winkeyMode) Serial.printf("[RADIO] boot=%s\n", radioBootName(bootRadio));
-  if (!winkeyMode) Serial.printf("[RTC-BOOT] epoch=%lld RTC=%s\n",
+  if (!winkeyMode) dbg.printf("[RADIO] boot=%s\n", radioBootName(bootRadio));
+  if (!winkeyMode) dbg.printf("[RTC-BOOT] epoch=%lld RTC=%s\n",
       static_cast<long long>(time(nullptr)), rtcHardwareFound ? "presente" : "assente");
   if (bootRadio == RadioBoot::Ble) bleSetup();
   if (bootRadio == RadioBoot::Wifi || bootRadio == RadioBoot::Scan) {
@@ -1255,8 +1346,8 @@ void setup() {
   }
   appReady = true;
 
-  Serial.println("\n=== INIT COMPLETE ===\n");
-  Serial.printf("FREE HEAP: %d bytes\n", ESP.getFreeHeap());
+  dbg.println("\n=== INIT COMPLETE ===\n");
+  dbg.printf("FREE HEAP: %d bytes\n", ESP.getFreeHeap());
   sendHelp();
 }
 
@@ -1269,6 +1360,7 @@ void savePreferences() {
   preferences.putBool(PREF_PAD_REV, paddleReversed);
   preferences.putInt(PREF_BEACON_INT, beaconIntervalSec);
   preferences.putInt("contestcnt", contestCounter);
+  preferences.putBool(PREF_PROTO, winkeyMode);  // ricorda K3NG / Winkey al riavvio
   preferences.end();
 }
 // Salva UNA memoria K3NG in NVS (chiamata dopo ogni \P)
@@ -1305,6 +1397,7 @@ void loadPreferences() {
   paddleReversed = preferences.getBool(PREF_PAD_REV, false);
   beaconIntervalSec = preferences.getInt(PREF_BEACON_INT, 60);
   contestCounter = preferences.getInt("contestcnt", 1);
+  winkeyMode = preferences.getBool(PREF_PROTO, false);
 
   // CARICAMENTO MESSAGGI (Fondamentale!)
   cqMessage = preferences.getString("msg0", "CQ CQ DE IW1RMM IW1RMM K");
@@ -1330,11 +1423,11 @@ bool setupTasks() {
     serialResult = xTaskCreatePinnedToCore(serialTask, "SerialTask", 4096, NULL, 1, &serialTaskHandle, 0);
   }
 #if WIFI_PREP_DIAGNOSTICS
-  Serial.printf("[DIAG] task_morse=%ld task_serial=%ld\n", (long)morseResult, (long)serialResult);
+  dbg.printf("[DIAG] task_morse=%ld task_serial=%ld\n", (long)morseResult, (long)serialResult);
 #endif
   if (serialResult != pdPASS) {
     if (morseResult == pdPASS) vTaskDelete(morseTaskHandle);
-    Serial.println("INIT ERROR: application tasks");
+    dbg.println("INIT ERROR: application tasks");
     return false;
   }
   return true;
@@ -1347,10 +1440,10 @@ bool setupPins() {
   pinMode(PADDLE_DIT, INPUT);
   // Keep the application reference until reboot. The DAC owns its separate references.
   const bool rtcClockAcquired = periph_rtc_dig_clk8m_enable();
-  Serial.printf("[RTC-CLK] acquire=%d frequency_hz=%lu\n", int(rtcClockAcquired),
+  dbg.printf("[RTC-CLK] acquire=%d frequency_hz=%lu\n", int(rtcClockAcquired),
                 rtcClockAcquired ? (unsigned long)periph_rtc_dig_clk8m_get_freq() : 0UL);
   if (!rtcClockAcquired) {
-    Serial.println("INIT ERROR: RTC clock for sidetone");
+    dbg.println("INIT ERROR: RTC clock for sidetone");
     return false;
   }
   dac1.outputCW(audioTone, toneVol);
@@ -1429,7 +1522,7 @@ bool waitTouch(int &rawX, int &rawY) {
 }
 
 void runTouchCalibration() {
-  Serial.println("TouchCal: START - send 'R' over serial to cancel");
+  dbg.println("TouchCal: START - send 'R' over serial to cancel");
 
   tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_WHITE);
@@ -1463,12 +1556,12 @@ void runTouchCalibration() {
     tft.drawString(labels[i], 160, 110, 2);
     drawCross(px[i], py[i], TFT_GREEN);
 
-    Serial.printf("TouchCal: point %s\n", labels[i]);
+    dbg.printf("TouchCal: point %s\n", labels[i]);
 
     int rx, ry;
     if (!waitTouch(rx, ry)) {
       // Annullato o timeout: conserva la calibrazione corrente
-      Serial.println("TouchCal: cancelled - previous calibration kept");
+      dbg.println("TouchCal: cancelled - previous calibration kept");
       tft.fillScreen(TFT_BLACK);
       tft.setTextColor(TFT_YELLOW);
       tft.setTextDatum(MC_DATUM);
@@ -1480,7 +1573,7 @@ void runTouchCalibration() {
 
     rawX[i] = rx;
     rawY[i] = ry;
-    Serial.printf("  raw: x=%d y=%d\n", rx, ry);
+    dbg.printf("  raw: x=%d y=%d\n", rx, ry);
 
     // Conferma visiva
     drawCross(px[i], py[i], TFT_RED);
@@ -1489,7 +1582,7 @@ void runTouchCalibration() {
 
   TouchBounds bounds{};
   if (!extrapolateTouch(rawX, rawY, W, H, M, bounds)) {
-    Serial.println("TouchCal: invalid bounds - previous calibration kept");
+    dbg.println("TouchCal: invalid bounds - previous calibration kept");
     tft.fillScreen(TFT_BLACK);
     tft.setTextColor(TFT_RED);
     tft.setTextDatum(MC_DATUM);
@@ -1503,7 +1596,7 @@ void runTouchCalibration() {
 
   const int xmin = bounds.xmin, xmax = bounds.xmax;
   const int ymin = bounds.ymin, ymax = bounds.ymax;
-  Serial.printf("TouchCal: bounds x=%d-%d y=%d-%d\n", xmin, xmax, ymin, ymax);
+  dbg.printf("TouchCal: bounds x=%d-%d y=%d-%d\n", xmin, xmax, ymin, ymax);
 
   // Mostra risultato e chiede conferma (timeout 10s = conferma automatica)
   tft.fillScreen(TFT_BLACK);
@@ -1518,7 +1611,7 @@ void runTouchCalibration() {
   tft.setTextColor(TFT_YELLOW);
   tft.drawString("Tap to confirm (auto in 10s)", 160, 195, 2);
 
-  Serial.println("TouchCal: tap to confirm or wait 10s");
+  dbg.println("TouchCal: tap to confirm or wait 10s");
 
   // Il tocco del quarto punto non vale come conferma.
   const unsigned long releaseStart = millis();
@@ -1542,7 +1635,7 @@ void runTouchCalibration() {
   if (confirmed || (millis() - t >= 10000)) {
     if (calibrationCancelled()) return;
     if (!touchCalSave(xmin, xmax, ymin, ymax)) {
-      Serial.println("TouchCal: NVS save failed");
+      dbg.println("TouchCal: NVS save failed");
       tft.fillScreen(TFT_BLACK);
       tft.setTextColor(TFT_RED);
       tft.drawString("Save failed", 160, 120, 2);
@@ -1565,9 +1658,9 @@ void setupTouch() {
     touch_x_max = 3730;
     touch_y_min = 387;
     touch_y_max = 3763;
-    Serial.println("TouchCal: no valid NVS calibration, using defaults");
+    dbg.println("TouchCal: no valid NVS calibration, using defaults");
   } else {
-    Serial.println("TouchCal: bounds loaded from NVS");
+    dbg.println("TouchCal: bounds loaded from NVS");
   }
 
   // Init bus VSPI separato per touch (non condivide con TFT_eSPI)
@@ -1575,26 +1668,26 @@ void setupTouch() {
   touchscreen.begin(touchSPI);
   touchscreen.setRotation(1);
 
-  Serial.println("Touch init OK (XPT2046_Touchscreen / VSPI)");
+  dbg.println("Touch init OK (XPT2046_Touchscreen / VSPI)");
   bleSend("Touch init OK (XPT2046_Touchscreen / VSPI)\n");
   // SD init spostata DOPO setupLVGL() - tft.begin() resetta SPI e rompe SD se init prima
-  Serial.printf("  Cal: x %d-%d  y %d-%d\n",
+  dbg.printf("  Cal: x %d-%d  y %d-%d\n",
                 touch_x_min, touch_x_max, touch_y_min, touch_y_max);
 }
 
 void setupLVGL(lv_color_t *drawPixels) {
-  Serial.println("LVGL: lv_init...");
+  dbg.println("LVGL: lv_init...");
   bleSend("LVGL: lv_init...\n");
   lv_init();
   delay(500);  // â† aggiungi questa riga
-  Serial.println("LVGL: tft.begin...");
+  dbg.println("LVGL: tft.begin...");
   bleSend("LVGL: tft.begin...\n");
   tft.begin();
-  Serial.println("LVGL: tft.setRotation...");
+  dbg.println("LVGL: tft.setRotation...");
   tft.setRotation(1);
-  Serial.println("LVGL: lv_disp_draw_buf_init...");
+  dbg.println("LVGL: lv_disp_draw_buf_init...");
   lv_disp_draw_buf_init(&draw_buf, drawPixels, NULL, tftDrawPixels);
-  Serial.println("LVGL: disp_drv...");
+  dbg.println("LVGL: disp_drv...");
   static lv_disp_drv_t disp_drv;
   lv_disp_drv_init(&disp_drv);
   disp_drv.hor_res = screenWidth;
@@ -1602,13 +1695,13 @@ void setupLVGL(lv_color_t *drawPixels) {
   disp_drv.flush_cb = my_disp_flush;
   disp_drv.draw_buf = &draw_buf;
   lv_disp_drv_register(&disp_drv);
-  Serial.println("LVGL: indev_drv...");
+  dbg.println("LVGL: indev_drv...");
   static lv_indev_drv_t indev_drv;
   lv_indev_drv_init(&indev_drv);
   indev_drv.type = LV_INDEV_TYPE_POINTER;
   indev_drv.read_cb = my_touchpad_read;
   lv_indev_drv_register(&indev_drv);
-  Serial.println("LVGL: done.");
+  dbg.println("LVGL: done.");
 }
 void setupTimer() {
   morseTimer = timerBegin(1000000);
@@ -2233,7 +2326,7 @@ bool sdScanFiles() {
   if (!lock) return false;
   File root = SD.open("/");
   if (!root) {
-    Serial.println("SD: impossibile aprire /");
+    dbg.println("SD: impossibile aprire /");
     return false;
   }
   sdFileCount = 0;
@@ -2241,7 +2334,7 @@ bool sdScanFiles() {
   while (f && sdFileCount < SD_MAX_FILES) {
     if (!f.isDirectory()) {
       String rawName = f.name();
-      Serial.printf("SD scan: [%s]\n", rawName.c_str());
+      dbg.printf("SD scan: [%s]\n", rawName.c_str());
       String nm = rawName;
       nm.toUpperCase();
       if (nm.endsWith(".TXT")) {
@@ -2256,7 +2349,7 @@ bool sdScanFiles() {
   }
   if (f) f.close();
   root.close();
-  Serial.printf("SD: trovati %d file\n", sdFileCount);
+  dbg.printf("SD: trovati %d file\n", sdFileCount);
   return true;
 }
 
@@ -2317,7 +2410,7 @@ void sdLoadFile(String filename) {
     sdUpdateButtons();
     for (int r = 0; r < 5; r++)
       if (lblSdRow[r]) lv_label_set_text(lblSdRow[r], r == 0 ? error : "");
-    Serial.printf("SD: %s\n", error);
+    dbg.printf("SD: %s\n", error);
     return;
   }
   sdFileName = clean;
@@ -2346,7 +2439,7 @@ void sdLoadFile(String filename) {
     while (pos < textLen && sdText[pos] == ' ') pos++;
   }
   sdUpdateButtons();
-  Serial.println("sdLoadFile: OK");
+  dbg.println("sdLoadFile: OK");
 }
 
 // Popup lista file
@@ -2554,7 +2647,7 @@ void sdPlayerTask() {
     sdState = SD_IDLE;
     sdCharIndex = 0;
     sdUpdateButtons();
-    Serial.println("SD Player: fine testo");
+    dbg.println("SD Player: fine testo");
     return;
   }
 
@@ -2590,9 +2683,9 @@ void createTabSettings() {
   btnProtocol = lv_btn_create(tabSettings);
   lv_obj_set_size(btnProtocol, 140, 32);
   lv_obj_set_pos(btnProtocol, 10, 50);
-  lv_obj_set_style_bg_color(btnProtocol, lv_color_hex(0x00AA00), 0);  // verde = K3NG
+  lv_obj_set_style_bg_color(btnProtocol, lv_color_hex(winkeyMode ? 0x0066CC : 0x00AA00), 0);  // verde = K3NG, blu = Winkey
   lv_obj_t *lProt = lv_label_create(btnProtocol);
-  lv_label_set_text(lProt, "Mode: K3NG");
+  lv_label_set_text(lProt, winkeyMode ? "Mode: WINKEY" : "Mode: K3NG");
   lv_obj_set_style_text_font(lProt, &lv_font_montserrat_12, 0);
   lv_obj_center(lProt);
   lv_obj_add_event_cb(btnProtocol, onProtocolToggle, LV_EVENT_CLICKED, NULL);
@@ -2672,7 +2765,7 @@ void onFarnsworthToggle(lv_event_t *e) {
     UNLOCK();
 
     updateFarnsworthButton();
-    Serial.println("Farnsworth DISABLED");
+    dbg.println("Farnsworth DISABLED");
   }
 }
 
@@ -2790,7 +2883,7 @@ void onFarnsworthSave(lv_event_t *e) {
 
   updateFarnsworthButton();
 
-  Serial.printf("Farnsworth ENABLED: effective=%d WPM, chars=%d WPM\n", effectiveWpm, charWpm);
+  dbg.printf("Farnsworth ENABLED: effective=%d WPM, chars=%d WPM\n", effectiveWpm, charWpm);
 }
 // ============================================================================
 // HSCW POPUP SLIDER - Implementazione
@@ -2911,7 +3004,7 @@ void onHscwSave(lv_event_t *e) {
   savePreferences();
 
   // Log e avviso
-  Serial.printf("HSCW mode: %d WPM (dit=%.1f ms)\n", tempHscwWPM, 1200.0f / tempHscwWPM);
+  dbg.printf("HSCW mode: %d WPM (dit=%.1f ms)\n", tempHscwWPM, 1200.0f / tempHscwWPM);
 }
 
 // Annulla cambio HSCW
@@ -2926,7 +3019,7 @@ void onHscwCancel(lv_event_t *e) {
   LOCK();
   int currentWPM = wpm;
   UNLOCK();
-  Serial.printf("HSCW popup cancelled, keeping WPM=%d\n", currentWPM);
+  dbg.printf("HSCW popup cancelled, keeping WPM=%d\n", currentWPM);
 }
 
 // ============================================================================
@@ -3002,10 +3095,10 @@ void onQrssToggle(lv_event_t *e) {
   UNLOCK();
 
   if (mode != QRSS_OFF) {
-    Serial.printf("QRSS%d enabled: dit=%.0f ms (%.3f WPM)\n",
+    dbg.printf("QRSS%d enabled: dit=%.0f ms (%.3f WPM)\n",
                   (int)mode, ditMs, 1200.0f / ditMs);
   } else {
-    Serial.println("QRSS disabled, normal timing restored");
+    dbg.println("QRSS disabled, normal timing restored");
   }
   updateQrssButton();
 }
@@ -3022,7 +3115,7 @@ static uint32_t bleSetupStartedAt = 0;
 static void logBleHeap(const char *phase, int result, UBaseType_t stackFree = 0) {
   if (winkeyMode) return;
   constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-  Serial.printf("[NIMBLE] %s rc=%d free=%u min=%u largest=%u setup_stack=%u controller=%d\n",
+  dbg.printf("[NIMBLE] %s rc=%d free=%u min=%u largest=%u setup_stack=%u controller=%d\n",
                 phase, result, unsigned(heap_caps_get_free_size(caps)),
                 unsigned(heap_caps_get_minimum_free_size(caps)),
                 unsigned(heap_caps_get_largest_free_block(caps)),
@@ -3039,7 +3132,7 @@ void bleSetupTask(void *param) {
   bleRxQueue = xQueueCreate(BLE_RX_CAPACITY + 1, sizeof(uint8_t));
   bleRxLine = static_cast<char *>(malloc(BLE_LINE_MAX + 1));
 #if WIFI_PREP_DIAGNOSTICS
-  if (!winkeyMode) Serial.printf("[DIAG] queue_ble=%d line_ble=%d\n", bleRxQueue != NULL, bleRxLine != nullptr);
+  if (!winkeyMode) dbg.printf("[DIAG] queue_ble=%d line_ble=%d\n", bleRxQueue != NULL, bleRxLine != nullptr);
 #endif
   if (!bleRxQueue || !bleRxLine) {
     if (bleRxQueue) vQueueDelete(bleRxQueue);
@@ -3073,7 +3166,7 @@ void bleSetupTask(void *param) {
 
   logBleHeap("before_tx", 1, uxTaskGetStackHighWaterMark(nullptr));
   bleTxCharacteristic = service->createCharacteristic(BLE_CHARACTERISTIC_UUID_TX, NIMBLE_PROPERTY::NOTIFY);
-  auto *rx = service->createCharacteristic(BLE_CHARACTERISTIC_UUID_RX, NIMBLE_PROPERTY::WRITE);
+  auto *rx = service->createCharacteristic(BLE_CHARACTERISTIC_UUID_RX, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   if (!bleTxCharacteristic || !rx) {
     failBleSetup("characteristic_failed");
     vTaskDelete(nullptr);
@@ -3091,7 +3184,7 @@ void bleSetupTask(void *param) {
     return;
   }
   logBleHeap("gatt_ready", 1, uxTaskGetStackHighWaterMark(nullptr));
-  if (!winkeyMode) Serial.println("BLE: Stack ready");
+  if (!winkeyMode) dbg.println("BLE: Stack ready");
 #if WIFI_PREP_DIAGNOSTICS
   diagBleStack.store(uxTaskGetStackHighWaterMark(NULL), std::memory_order_relaxed);
 #endif
@@ -3106,9 +3199,9 @@ void bleSetup() {
   const BaseType_t result = xTaskCreatePinnedToCore(bleSetupTask, "BLESetup", 8192, NULL, 5, NULL, 1);
   bleSetupStarted = result == pdPASS;
 #if WIFI_PREP_DIAGNOSTICS
-  if (!winkeyMode) Serial.printf("[DIAG] task_ble=%ld\n", (long)result);
+  if (!winkeyMode) dbg.printf("[DIAG] task_ble=%ld\n", (long)result);
 #endif
-  if (!bleSetupStarted && !winkeyMode) Serial.println("INIT ERROR: BLESetup task");
+  if (!bleSetupStarted && !winkeyMode) dbg.println("INIT ERROR: BLESetup task");
   bleUiUpdatePending = true;
 }
 bool radioBleOwnsStack() {
@@ -3124,7 +3217,7 @@ static void scheduleRadioRestart(RadioBoot mode) {
   nextRadio = mode;
   restartRadioRequested = true;
   bleUiUpdatePending = true;
-  if (!winkeyMode) Serial.printf("[RADIO] restart=%s (attendo CW a riposo)\n", radioBootName(mode));
+  if (!winkeyMode) dbg.printf("[RADIO] restart=%s (attendo CW a riposo)\n", radioBootName(mode));
 }
 
 bool radioAllowWifi(bool scan) {
@@ -3148,7 +3241,7 @@ bool radioAllowWifi(bool scan) {
     const unsigned largestAfter = heap_caps_get_largest_free_block(caps);
     const unsigned minAfter = heap_caps_get_minimum_free_size(caps);
     if (!winkeyMode) {
-      Serial.printf("[RADIO] BT release=%d controller=%d classic=%d->%d ble=%d->%d "
+      dbg.printf("[RADIO] BT release=%d controller=%d classic=%d->%d ble=%d->%d "
                     "heap=%u->%u largest=%u->%u min=%u->%u\n",
                     released, int(status), classicBefore, btMemReleased(BT_MODE_CLASSIC_BT),
                     bleBefore, btMemReleased(BT_MODE_BLE), freeBefore, freeAfter,
@@ -3220,7 +3313,7 @@ void bleInit() {
   }
   bleEnabled = true;
   bleUiUpdatePending = true;
-  if (!winkeyMode) Serial.println("BLE: Advertising started");
+  if (!winkeyMode) dbg.println("BLE: Advertising started");
 }
 void onBleToggle(lv_event_t *e) {
   if (radioRestartPending()) return;
@@ -3234,6 +3327,7 @@ void onBleToggle(lv_event_t *e) {
   updateBleButton();
 }
 void bleSend(const String &data) {
+  if (winkeyMode) return;  // in WinKey il canale BLE trasporta solo protocollo binario
   if (!bleEnabled || !bleClientConnected || !bleTxCharacteristic) return;
   const uint16_t peer = bleNotifyPeer.load();
   if (peer != BLE_HS_CONN_HANDLE_NONE && data.length() && data.length() <= BLE_ATT_ATTR_MAX_LEN) {
@@ -4088,7 +4182,7 @@ void updateStatusLabels() {
 void onWpmUp(lv_event_t *e) {
   // Se QRSS attivo, impedisci cambio WPM
   if (qrssMode != QRSS_OFF) {
-    Serial.println("WPM locked in QRSS mode");
+    dbg.println("WPM locked in QRSS mode");
     return;
   }
   LOCK();
@@ -4115,7 +4209,7 @@ void onWpmUp(lv_event_t *e) {
 void onWpmDown(lv_event_t *e) {
   // Se QRSS attivo, impedisci cambio WPM
   if (qrssMode != QRSS_OFF) {
-    Serial.println("WPM locked in QRSS mode");
+    dbg.println("WPM locked in QRSS mode");
     return;
   }
   LOCK();
@@ -4134,8 +4228,8 @@ void onWpmDown(lv_event_t *e) {
   UNLOCK();
   postDisplay(DISP_WPM, wpm);
   savePreferences();
-  Serial.print("WPM: ");
-  Serial.println(wpm);
+  dbg.print("WPM: ");
+  dbg.println(wpm);
 }
 
 void onVolUp(lv_event_t *e) {
@@ -4156,12 +4250,14 @@ void onFreqUp(lv_event_t *e) {
   audioTone = constrain(audioTone + 50, MIN_FREQ, MAX_FREQ);
   UNLOCK();
   updateStatusLabels();
+  savePreferences();
 }
 void onFreqDown(lv_event_t *e) {
   LOCK();
   audioTone = constrain(audioTone - 50, MIN_FREQ, MAX_FREQ);
   UNLOCK();
   updateStatusLabels();
+  savePreferences();
 }
 
 // [FIX-1] onIambicMode: aggiorna solo variabile locale, il display
@@ -4287,7 +4383,7 @@ void onTune(lv_event_t *e) {
   // (il morseTask lo legge e attiva/disattiva il DAC)
   lv_obj_set_style_bg_color(btnTune,
                             t ? lv_color_hex(0xFF0000) : lv_palette_main(LV_PALETTE_GREY), 0);
-  Serial.println(t ? "Tune ON" : "Tune OFF");
+  dbg.println(t ? "Tune ON" : "Tune OFF");
 }
 
 void onMacro(lv_event_t *e) {
@@ -4320,7 +4416,7 @@ void onStop(lv_event_t *e) {
   postDisplay(DISP_TX_LED, 0);
   lv_obj_set_style_bg_color(btnTune, lv_palette_main(LV_PALETTE_GREY), 0);
   lv_obj_set_style_bg_color(btnBeacon, lv_palette_main(LV_PALETTE_GREY), 0);
-  Serial.println("STOP");
+  dbg.println("STOP");
 }
 
 void onRecalibrate(lv_event_t *e) {
@@ -4344,10 +4440,21 @@ void onProtocolToggle(lv_event_t *e) {
       winkeyHostOpen = false;
       Serial.flush();
       Serial.begin(115200);
-      Serial.println("\n>>> K3NG mode ACTIVE <<<");
-      Serial.println("Type \\H for help");
+      dbg.println("\n>>> K3NG mode ACTIVE <<<");
+      dbg.println("Type \\H for help");
     }
   }
+  savePreferences();  // ricorda il protocollo scelto al prossimo riavvio
+}
+
+// Colore pulsante Mode: K3NG = verde, WINKEY = blu, WINKEY + host PC connesso = verde
+void updateProtocolButton() {
+  if (!btnProtocol) return;
+  uint32_t col;
+  if (!winkeyMode) col = 0x00AA00;          // K3NG
+  else if (winkeyHostOpen) col = 0x00AA00;  // WinKey con host aperto
+  else col = 0x0066CC;                      // WinKey in attesa
+  lv_obj_set_style_bg_color(btnProtocol, lv_color_hex(col), 0);
 }
 
 // ============================================================================
@@ -4415,7 +4522,7 @@ void onContest(lv_event_t *e) {
       char buf[12];
       snprintf(buf, sizeof(buf), "CTEST\n%03d", cc);
       if (btnContest) lv_label_set_text(lv_obj_get_child(btnContest, 0), buf);
-      Serial.printf("Contest TX sent, next=%d\n", cc);
+      dbg.printf("Contest TX sent, next=%d\n", cc);
 
     } else if (held >= 400) {
       // PRESS 400-1000ms: apri popup setting
@@ -4432,7 +4539,7 @@ void onContest(lv_event_t *e) {
         UNLOCK();
         preferences.putInt("contestcnt", 1);
         if (btnContest) lv_label_set_text(lv_obj_get_child(btnContest, 0), "CONTEST");
-        Serial.println("Contest reset to 1");
+        dbg.println("Contest reset to 1");
         contestLastRelease = 0;  // impedisce terzo tocco
       } else {
         // Primo tocco: aspetta il secondo
@@ -4530,7 +4637,7 @@ bool WebManage::saveMacro(unsigned index, const char *text) {
 void onMsgEditorSave(lv_event_t *e) {
   if (!msgEditorTA || msgEditIndex < 0) return;
   if (!WebManage::saveMacro(msgEditIndex, lv_textarea_get_text(msgEditorTA))) {
-    Serial.println("[MACRO] Salvataggio non riuscito");
+    dbg.println("[MACRO] Salvataggio non riuscito");
     return;
   }
 
@@ -5064,6 +5171,11 @@ void sendFromBuffer() {
     return;
   }
 
+  if (!remote && winkeyMode && wkPaused) {  // Winkey: comando 0x06 Pause
+    UNLOCK();
+    return;
+  }
+  if (!remote) wkTxBusy = true;  // visibile al parser Winkey: la trasmissione non e' ancora finita
   morseBufferBusy = true;
   if (remote) {
     morseTcpSession = tcpMorseOwner;
@@ -5071,6 +5183,27 @@ void sendFromBuffer() {
     morseTcpInterrupted = false;
   }
   const char c = pending.charAt(0);
+
+  // Token dei comandi Winkey "buffered" (0x01..0x06): eseguiti in ordine col testo
+  if (!remote && winkeyMode && (uint8_t)c >= 0x01 && (uint8_t)c <= 0x06) {
+    const int need = winkeyTokenLen((uint8_t)c);
+    uint8_t tok[3] = { 0, 0, 0 };
+    for (int i = 0; i < need && i < (int)pending.length(); i++) tok[i] = (uint8_t)pending.charAt(i);
+    pending.remove(0, need);
+    const bool tokEmpty = pending.isEmpty();
+    UNLOCK();
+    winkeyRunToken(tok);
+    wkTxBusy = false;
+    morseBufferBusy = false;
+    if (tokEmpty) {
+      LOCK();
+      isBufferMode = false;
+      UNLOCK();
+      postDisplay(DISP_KEYER_LABEL, 0);
+    }
+    return;
+  }
+
   String prosign;
   int consumed = 1;
   if (c == '<') {
@@ -5086,10 +5219,13 @@ void sendFromBuffer() {
   const bool empty = pending.isEmpty();
   UNLOCK();
   if (prosign.length()) {
-    if (!remote) Serial.printf("<%s>", prosign.c_str());
+    if (!remote) dbg.printf("<%s>", prosign.c_str());
     sendProsign(prosign);
   } else {
-    if (!remote) Serial.print(c);
+    if (!remote) {
+      dbg.print(c);       // eco console K3NG (muto in modalita' Winkey)
+      winkeyEchoChar(c);     // eco verso l'host Winkey (solo winkeyMode + host aperto)
+    }
     sendMorseChar(c);
   }
 
@@ -5103,12 +5239,21 @@ void sendFromBuffer() {
   }
   morseTcpSession = 0;
   morseBufferBusy = false;
+  wkTxBusy = false;
   if (!remote && empty) {
     LOCK();
     isBufferMode = false;
     UNLOCK();
     postDisplay(DISP_KEYER_LABEL, 0);
   }
+}
+
+// Winkey "merge letters": due lettere unite in un prosign (nessuno spazio tra le due)
+void sendMerged(char a, char b) {
+  sendNoCharSpace = true;
+  sendMorseChar(a);
+  sendNoCharSpace = false;
+  sendMorseChar(b);
 }
 
 // ============================================================================
@@ -5182,7 +5327,7 @@ void sendProsign(const String &code) {
     sendDit(ditLen);
   } else {
     // Prosign non riconosciuto: invia le lettere normalmente con spazio
-    Serial.printf("[PROSIGN] Unknown: <%s> - sending as letters\n", code.c_str());
+    dbg.printf("[PROSIGN] Unknown: <%s> - sending as letters\n", code.c_str());
     for (int i = 0; i < code.length(); i++) {
       sendMorseChar(code.charAt(i));
     }
@@ -5199,6 +5344,7 @@ void sendProsign(const String &code) {
   }
 }
 
+static bool sendNoCharSpace = false;  // true: salta lo spazio dopo il carattere (merge)
 void sendMorseChar(char c) {
   c = toupper(c);
   LOCK();
@@ -5489,7 +5635,7 @@ void sendMorseChar(char c) {
       break;  // BT
     default: supported = false; morseToneOff(ditLen * 2); break;
   }
-  morseToneOff(cs);    // inter-char space
+  if (!sendNoCharSpace) morseToneOff(cs);  // inter-char space
   if (training) return;
   postDisplayChar(c);  // aggiorna barra blu tramite queue
   if (supported && (!morseTcpSession || !morseTcpInterrupted)) WebControl::recordCharacter(c, morseTcpSession);
@@ -5605,12 +5751,13 @@ void printDitDah() {
         }
         postDisplayChar(decoded);
         WebControl::recordCharacter(decoded);
+        if (winkeyMode && winkeyHostOpen && (winkeyModeReg & 0x40)) wkWrite((uint8_t)decoded);  // WK mode reg bit 6
         // \E Echo paddle: rimanda carattere decodificato su Serial e BLE
         LOCK();
         bool echo = echoEnabled;
         UNLOCK();
         if (echo) {
-          Serial.print(decoded);
+          dbg.print(decoded);
           bleSend(String(decoded));
           const auto peer = tcpEchoOwner.load();
           if (peer) TcpK3ng::reply(peer, &decoded, 1);
@@ -5637,6 +5784,7 @@ void printDitDah() {
       }
       postDisplayChar(' ');
       WebControl::recordCharacter(' ');
+      if (winkeyMode && winkeyHostOpen && (winkeyModeReg & 0x40)) wkWrite((uint8_t)' ');
       paddleSpace = false;
     }
   }
@@ -5779,8 +5927,8 @@ void checkSerial() {
     }
     return;
   }
-  // Prima leggi da BLE (se abilitato)
-  checkSerialBle();
+  // Prima leggi da BLE (se abilitato). In WinKey i byte BLE sono protocollo binario: li legge il parser.
+  if (!winkeyMode) checkSerialBle();
 
   // Switcha tra K3NG (ASCII) e Winkey (binario) in base a winkeyMode
   if (winkeyMode) {
@@ -5825,12 +5973,12 @@ void checkSerial() {
               UNLOCK();
               postDisplay(DISP_WPM, v);
               savePreferences();
-              Serial.printf("WPM: %d\n", v);
+              dbg.printf("WPM: %d\n", v);
             } else {
               LOCK();
               int v = wpm;
               UNLOCK();
-              Serial.printf("WPM: %d\n", v);
+              dbg.printf("WPM: %d\n", v);
             }
             break;
           }
@@ -5845,12 +5993,12 @@ void checkSerial() {
               UNLOCK();
               postDisplay(DISP_FREQ, v);
               savePreferences();
-              Serial.printf("Freq: %d Hz\n", v);
+              dbg.printf("Freq: %d Hz\n", v);
             } else {
               LOCK();
               int v = audioTone;
               UNLOCK();
-              Serial.printf("Freq: %d Hz\n", v);
+              dbg.printf("Freq: %d Hz\n", v);
             }
             break;
           }
@@ -5865,12 +6013,12 @@ void checkSerial() {
               changeVolume(level);
               UNLOCK();
               postDisplay(DISP_VOL, level);
-              Serial.printf("Vol: %d\n", v);
+              dbg.printf("Vol: %d\n", v);
             } else {
               LOCK();
               int v = volumeUiLevel(volumeLevel);
               UNLOCK();
-              Serial.printf("Vol: %d\n", v);
+              dbg.printf("Vol: %d\n", v);
             }
             break;
           }
@@ -5885,12 +6033,12 @@ void checkSerial() {
               calculateMorseTiming();
               UNLOCK();
               savePreferences();
-              Serial.printf("Weight: %.2f\n", v);
+              dbg.printf("Weight: %.2f\n", v);
             } else {
               LOCK();
               float v = spacing_Weight;
               UNLOCK();
-              Serial.printf("Weight: %.2f\n", v);
+              dbg.printf("Weight: %.2f\n", v);
             }
             break;
           }
@@ -5905,12 +6053,12 @@ void checkSerial() {
               calculateMorseTiming();
               UNLOCK();
               savePreferences();
-              Serial.printf("Ratio: %.2f\n", v);
+              dbg.printf("Ratio: %.2f\n", v);
             } else {
               LOCK();
               float v = dahRatio;
               UNLOCK();
-              Serial.printf("Ratio: %.2f\n", v);
+              dbg.printf("Ratio: %.2f\n", v);
             }
             break;
           }
@@ -5923,7 +6071,7 @@ void checkSerial() {
             bool t = isTuneMode;
             UNLOCK();
             postDisplay(DISP_TUNE, t ? 1 : 0);
-            Serial.println(t ? "Tune ON" : "Tune OFF");
+            dbg.println(t ? "Tune ON" : "Tune OFF");
             break;
           }
 
@@ -5941,7 +6089,7 @@ void checkSerial() {
             currentMode = IAMBIC_A;
             UNLOCK();
             postDisplay(DISP_IAMBIC_MODE, (int32_t)IAMBIC_A);
-            Serial.println("Mode: Iambic A");
+            dbg.println("Mode: Iambic A");
             break;
           }
 
@@ -5952,7 +6100,7 @@ void checkSerial() {
             currentMode = IAMBIC_B;
             UNLOCK();
             postDisplay(DISP_IAMBIC_MODE, (int32_t)IAMBIC_B);
-            Serial.println("Mode: Iambic B");
+            dbg.println("Mode: Iambic B");
             break;
           }
 
@@ -5963,7 +6111,7 @@ void checkSerial() {
             currentMode = MANUAL;
             UNLOCK();
             postDisplay(DISP_IAMBIC_MODE, (int32_t)MANUAL);
-            Serial.println("Mode: Manual");
+            dbg.println("Mode: Manual");
             break;
           }
 
@@ -5976,12 +6124,12 @@ void checkSerial() {
               paddleReversed = rev;
               UNLOCK();
               savePreferences();
-              Serial.printf("Paddle: %s\n", rev ? "REVERSED" : "NORMAL");
+              dbg.printf("Paddle: %s\n", rev ? "REVERSED" : "NORMAL");
             } else {
               LOCK();
               bool rev = paddleReversed;
               UNLOCK();
-              Serial.printf("Paddle: %s\n", rev ? "REVERSED" : "NORMAL");
+              dbg.printf("Paddle: %s\n", rev ? "REVERSED" : "NORMAL");
             }
             break;
           }
@@ -5991,7 +6139,7 @@ void checkSerial() {
           {
             clearBuffer();
             postDisplay(DISP_CLEAR);
-            Serial.println("Buffer cleared");
+            dbg.println("Buffer cleared");
             break;
           }
 
@@ -6001,7 +6149,7 @@ void checkSerial() {
             LOCK();
             int len = buffer.length();
             UNLOCK();
-            Serial.printf("Buffer chars: %d\n", len);
+            dbg.printf("Buffer chars: %d\n", len);
             break;
           }
 
@@ -6010,7 +6158,7 @@ void checkSerial() {
             if (param.length() > 0) {
               const int mode = constrain(serialParamInt(param), 0, 30);
               if (mode != 0 && mode != 3 && mode != 6 && mode != 10 && mode != 30) {
-                Serial.println("Invalid QRSS mode (use 0, 3, 6, 10, or 30)");
+                dbg.println("Invalid QRSS mode (use 0, 3, 6, 10, or 30)");
                 break;
               }
 
@@ -6020,9 +6168,9 @@ void checkSerial() {
               UNLOCK();
 
               if (mode != 0) {
-                Serial.printf("QRSS%d enabled\n", mode);
+                dbg.printf("QRSS%d enabled\n", mode);
               } else {
-                Serial.println("QRSS disabled");
+                dbg.println("QRSS disabled");
               }
 
               postDisplay(DISP_QRSS);
@@ -6032,9 +6180,9 @@ void checkSerial() {
               const float ditMs = qrssDitMs;
               UNLOCK();
               if (mode == QRSS_OFF) {
-                Serial.println("QRSS: OFF");
+                dbg.println("QRSS: OFF");
               } else {
-                Serial.printf("QRSS%d: dit=%.0f ms (%.3f WPM)\n", (int)mode, ditMs, 1200.0f / ditMs);
+                dbg.printf("QRSS%d: dit=%.0f ms (%.3f WPM)\n", (int)mode, ditMs, 1200.0f / ditMs);
               }
             }
             break;
@@ -6050,29 +6198,29 @@ void checkSerial() {
                 msg.trim();
                 if (msg.length() == 0) {
                   // Query: nessun testo → mostra contenuto senza toccare memoria
-                  Serial.printf("Memory %c = [%s]\n", letter, k3ngMem[letter - 'A'].c_str());
+                  dbg.printf("Memory %c = [%s]\n", letter, k3ngMem[letter - 'A'].c_str());
                 } else {
                   // Set: salva testo
                   int idx = letter - 'A';
                   k3ngMem[idx] = msg;
                   saveMemory(idx);
-                  Serial.printf("Memory %c saved: [%s]\n", letter, msg.c_str());
+                  dbg.printf("Memory %c saved: [%s]\n", letter, msg.c_str());
                 }
               } else {
-                Serial.println("ERR: use A-Z");
+                dbg.println("ERR: use A-Z");
               }
             } else {
               // \PL — lista tutte le memorie non vuote
-              Serial.println("\n=== Memories ===");
+              dbg.println("\n=== Memories ===");
               bool any = false;
               for (int i = 0; i < NUM_MEM; i++) {
                 if (k3ngMem[i].length() > 0) {
-                  Serial.printf("  %c: [%s]\n", 'A' + i, k3ngMem[i].c_str());
+                  dbg.printf("  %c: [%s]\n", 'A' + i, k3ngMem[i].c_str());
                   any = true;
                 }
               }
-              if (!any) Serial.println("  (all empty)");
-              Serial.println("================\n");
+              if (!any) dbg.println("  (all empty)");
+              dbg.println("================\n");
             }
             break;
           }
@@ -6088,9 +6236,9 @@ void checkSerial() {
                   LOCK();
                   buffer += msg;
                   UNLOCK();
-                  Serial.printf("Sending memory %c: %s\n", letter, msg.c_str());
+                  dbg.printf("Sending memory %c: %s\n", letter, msg.c_str());
                 } else {
-                  Serial.printf("Memory %c empty\n", letter);
+                  dbg.printf("Memory %c empty\n", letter);
                 }
               }
             }
@@ -6109,7 +6257,7 @@ void checkSerial() {
             s += "HW: ESP32-CYD ILI9341\n";
             s += "Protocol: K3NG+Winkey\n";
             s += "Author: IW1RMM\n";
-            Serial.print(s);
+            dbg.print(s);
             //bleSendLong(s);
             break;
           }
@@ -6128,7 +6276,7 @@ void checkSerial() {
                 farnsworthEnabled = false;
                 calculateMorseTiming();
                 UNLOCK();
-                Serial.println("Farnsworth DISABLED");
+                dbg.println("Farnsworth DISABLED");
 
                 postDisplay(DISP_FARNSWORTH);
               } else {
@@ -6144,7 +6292,7 @@ void checkSerial() {
                 calculateMorseTiming();
                 UNLOCK();
 
-                Serial.printf("Farnsworth ENABLED: effective=%d WPM, chars=%d WPM\n", effectiveWPM, currentWPM);
+                dbg.printf("Farnsworth ENABLED: effective=%d WPM, chars=%d WPM\n", effectiveWPM, currentWPM);
 
                 postDisplay(DISP_FARNSWORTH);
               }
@@ -6156,9 +6304,9 @@ void checkSerial() {
               int ch = wpm;
               UNLOCK();
               if (enabled) {
-                Serial.printf("Farnsworth: ON - effective=%d WPM, chars=%d WPM\n", eff, ch);
+                dbg.printf("Farnsworth: ON - effective=%d WPM, chars=%d WPM\n", eff, ch);
               } else {
-                Serial.println("Farnsworth: OFF");
+                dbg.println("Farnsworth: OFF");
               }
             }
             break;
@@ -6171,7 +6319,7 @@ void checkSerial() {
             currentMode = AUTO_MODE;
             UNLOCK();
             postDisplay(DISP_IAMBIC_MODE, (int32_t)AUTO_MODE);
-            Serial.println("Mode: Auto");
+            dbg.println("Mode: Auto");
             break;
           }
 
@@ -6179,7 +6327,7 @@ void checkSerial() {
         case 'X':
           {
             const bool tx = toggleTxEnabled();
-            Serial.printf("TX: %s\n", tx ? "ENABLED" : "DISABLED (sidetone only)");
+            dbg.printf("TX: %s\n", tx ? "ENABLED" : "DISABLED (sidetone only)");
             break;
           }
 
@@ -6190,25 +6338,25 @@ void checkSerial() {
             echoEnabled = !echoEnabled;
             bool ec = echoEnabled;
             UNLOCK();
-            Serial.printf("Echo: %s\n", ec ? "ON" : "OFF");
+            dbg.printf("Echo: %s\n", ec ? "ON" : "OFF");
             break;
           }
 
         // --- SET GMT OFFSET (\Gn) ---
         case 'G':
           {
-            if (param.length() && !ClockSettings::setOffsetText(param.c_str())) Serial.println("ERR: GMT offset -12..+14");
-            else Serial.printf("GMT offset: %+d\n", ClockSettings::offset());
+            if (param.length() && !ClockSettings::setOffsetText(param.c_str())) dbg.println("ERR: GMT offset -12..+14");
+            else dbg.printf("GMT offset: %+d\n", ClockSettings::offset());
             break;
           }
         case 'Z':
           {
-            if (param.length()) Serial.println(ClockSettings::setUtc(param.c_str()));
+            if (param.length()) dbg.println(ClockSettings::setUtc(param.c_str()));
             else {
               int dd, mo, yy, hh, mi, ss;
               if (rtcHardwareFound && ds3231Read(dd, mo, yy, hh, mi, ss))
-                Serial.printf("[RTC READ]: %02d/%02d/%04d %02d:%02d:%02d UTC\n", dd, mo, yy, hh, mi, ss);
-              else Serial.println("[RTC-ERR] RTC absent or invalid");
+                dbg.printf("[RTC READ]: %02d/%02d/%04d %02d:%02d:%02d UTC\n", dd, mo, yy, hh, mi, ss);
+              else dbg.println("[RTC-ERR] RTC absent or invalid");
             }
             break;
           }
@@ -6217,8 +6365,8 @@ void checkSerial() {
 
         default:
           {
-            Serial.print("Unknown: \\");
-            Serial.println(cmd);
+            dbg.print("Unknown: \\");
+            dbg.println(cmd);
             break;
           }
       }
@@ -6278,153 +6426,272 @@ void sendStatus() {
            v_tx ? "ENABLED" : "DISABLED",
            v_echo ? "ON" : "OFF",
            v_buf.c_str());
-  Serial.print(buf);
+  dbg.print(buf);
   Serial.flush();  // attende che il buffer TX sia svuotato prima di continuare
 }
 
 void sendHelp() {
-  Serial.println("\n=== K3NG Commands ===");
-  Serial.println("--- Speed/Audio ---");
-  Serial.println("\\Snn   - Set/Get WPM (5-60)");
-  Serial.println("\\Ynn   - Farnsworth effective WPM (0=off)");
-  Serial.println("\\Fnnn  - Set/Get Freq Hz (300-1200)");
-  Serial.println("\\Ln    - Set/Get Vol (0=mute, 1-4)");
-  Serial.println("\\Wnn   - Set/Get Weight (80-120)");
-  Serial.println("\\Rnnn  - Set/Get Ratio (250-400)");
-  Serial.println("--- Mode ---");
-  Serial.println("\\A     - Iambic A");
-  Serial.println("\\B     - Iambic B");
-  Serial.println("\\K     - Manual key");
-  Serial.println("\\N0/1  - Paddle normal/reversed");
-  Serial.println("--- Memory ---");
-  Serial.println("\\PA<txt> - Save memory A (A-Z)");
-  Serial.println("\\PA     - Query memory A (no text = read)");
-  Serial.println("\\P      - List all memories (non-empty)");
-  Serial.println("\\MA     - Send memory A (A-Z)");
-  Serial.println("--- Control ---");
-  Serial.println("\\T     - Tune toggle");
-  Serial.println("\\C     - Clear buffer");
-  Serial.println("\\O     - Auto mode");
-  Serial.println("\\X     - TX enable/disable toggle");
-  Serial.println("\\E     - Paddle echo toggle");
-  Serial.println("\\Q     - QRSS");
-  Serial.println("\\U     - Query buffer length");
-  Serial.println("\\G+n   - Set GMT offset (es. \\G1 \\G-5)");
-  Serial.println("\\Z     - Set datetime (14 digits: GGMMAAAAHHMMSS)");
-  Serial.println("--- Info ---");
-  Serial.println("\\I     - Status");
-  Serial.println("\\V     - Version");
-  Serial.println("\\H     - This help");
-  Serial.println("--- Text ---");
-  Serial.println("chars  - Send as morse");
-  Serial.println("\\J     - ***Touch Calibration***");
-  Serial.println("=====================\n");
+  dbg.println("\n=== K3NG Commands ===");
+  dbg.println("--- Speed/Audio ---");
+  dbg.println("\\Snn   - Set/Get WPM (5-60)");
+  dbg.println("\\Ynn   - Farnsworth effective WPM (0=off)");
+  dbg.println("\\Fnnn  - Set/Get Freq Hz (300-1200)");
+  dbg.println("\\Ln    - Set/Get Vol (0=mute, 1-4)");
+  dbg.println("\\Wnn   - Set/Get Weight (80-120)");
+  dbg.println("\\Rnnn  - Set/Get Ratio (250-400)");
+  dbg.println("--- Mode ---");
+  dbg.println("\\A     - Iambic A");
+  dbg.println("\\B     - Iambic B");
+  dbg.println("\\K     - Manual key");
+  dbg.println("\\N0/1  - Paddle normal/reversed");
+  dbg.println("--- Memory ---");
+  dbg.println("\\PA<txt> - Save memory A (A-Z)");
+  dbg.println("\\PA     - Query memory A (no text = read)");
+  dbg.println("\\P      - List all memories (non-empty)");
+  dbg.println("\\MA     - Send memory A (A-Z)");
+  dbg.println("--- Control ---");
+  dbg.println("\\T     - Tune toggle");
+  dbg.println("\\C     - Clear buffer");
+  dbg.println("\\O     - Auto mode");
+  dbg.println("\\X     - TX enable/disable toggle");
+  dbg.println("\\E     - Paddle echo toggle");
+  dbg.println("\\Q     - QRSS");
+  dbg.println("\\U     - Query buffer length");
+  dbg.println("\\G+n   - Set GMT offset (es. \\G1 \\G-5)");
+  dbg.println("\\Z     - Set datetime (14 digits: GGMMAAAAHHMMSS)");
+  dbg.println("--- Info ---");
+  dbg.println("\\I     - Status");
+  dbg.println("\\V     - Version");
+  dbg.println("\\H     - This help");
+  dbg.println("--- Text ---");
+  dbg.println("chars  - Send as morse");
+  dbg.println("\\J     - ***Touch Calibration***");
+  dbg.println("=====================\n");
 }
 
 /*
 void sendHelp() {
-  Serial.println("\n=== K3NG Commands ===");
-  Serial.println("\\T - Tune  \\I - Info  \\A - IambicA");
-  Serial.println("\\B - IambicB  \\C - Clear  \\H - Help");
-  Serial.println("Text chars - send as morse");
-  Serial.println("=====================\n");
+  dbg.println("\n=== K3NG Commands ===");
+  dbg.println("\\T - Tune  \\I - Info  \\A - IambicA");
+  dbg.println("\\B - IambicB  \\C - Clear  \\H - Help");
+  dbg.println("Text chars - send as morse");
+  dbg.println("=====================\n");
 }
 */
 // ============================================================================
-// WINKEY WK3 PROTOCOL - Implementation
+// WINKEY (WK2 host mode) - Implementation
+//
+// Riscritta seguendo la documentazione K1EL WK3 (host mode) e il keyer K3NG
+// (service_winkey), che e' noto per funzionare con N1MM, fldigi, DXLab, ecc.
+//
+// Regole di base
+//  * In winkeyMode sulla seriale viaggiano SOLO byte di protocollo: tutte le
+//    dbg.print di debug passano da "dbg", che in winkeyMode e' muto.
+//  * Byte >= 0x20 = testo CW; byte < 0x20 = comando con 0..N parametri.
+//  * I comandi "buffered" (0x18-0x1E) entrano nel buffer di trasmissione come
+//    token (0x01..0x06) e vengono eseguiti IN ORDINE da sendFromBuffer().
+//  * Byte non sollecitati verso l'host (solo a host aperto):
+//      - status  0xC0 | WAIT(0x10) | BUSY(0x04) | XOFF(0x01)
+//      - 0xC4 all'inizio della trasmissione, 0xC0 alla fine del buffer
+//      - 0xC6 + 0xC0 su break-in dal paddle (sequenza usata da K3NG, gradita a N1MM)
+//      - echo dei caratteri man mano che vengono trasmessi
+//      - echo dei caratteri del paddle (bit 6 del mode register)
+//  * Il parser accetta comandi anche prima di Host Open (come K3NG): se l'host era
+//    gia' connesso quando si passa a modalita' WINKEY non deve ripetere l'open.
+//
+// Limiti noti (accettati e ignorati, ma con i parametri consumati correttamente):
+//  pointer command 0x16, software paddle 0x14, first extension 0x10, half-dit '|'.
 // ============================================================================
 
-// ---------------------------------------------------------------------------
-// winkeyBuildStatus() - costruisce il status byte WK3-compliant
-//   Tag MSB = 110 -> base 0xC0
-//   Bit 4: WAIT (buffer > 2/3 pieno)
-//   Bit 3: 0 (WK2 status identifier, non pushbutton)
-//   Bit 2: BUSY (buffer non vuoto o key down)
-//   Bit 1: BREAKIN (paddle attivo)
-//   Bit 0: XOFF (buffer > 2/3 pieno)
-// ---------------------------------------------------------------------------
-static uint8_t winkeyBuildStatus() {
-  uint8_t status = 0xC0;  // tag 110 in bit 7,6,5
-  LOCK();
-  bool bufferFull = (buffer.length() > 106);  // >2/3 di 160
-  bool keyDown = (ditOnFlag || dahOnFlag);
-  bool busy = (buffer.length() > 0) || keyDown;
-  bool breakin = (ditOnFlag || dahOnFlag);
-  UNLOCK();
-  if (bufferFull) status |= 0x10;  // bit 4 WAIT
-  // bit 3 = 0: identifica WK status byte (non pushbutton)
-  if (busy) status |= 0x04;        // bit 2 BUSY
-  if (breakin) status |= 0x02;     // bit 1 BREAKIN
-  if (bufferFull) status |= 0x01;  // bit 0 XOFF
-  return status;
+#define WK_XOFF_LEVEL 85       // XOFF quando il buffer supera 2/3 di 128 byte
+#define WK_BUF_MAX 250         // protezione da overflow del buffer
+#define WK_CMD_TIMEOUT_MS 1000 // comando incompleto -> reset parser (come K3NG)
+
+enum {
+  WKT_SPEED = 0x01,         // + wpm
+  WKT_WAIT = 0x02,          // + (secondi + 1)
+  WKT_KEYDN = 0x03,         // + (secondi + 1)
+  WKT_PTT = 0x04,           // + 1 (off) / 2 (on)
+  WKT_CANCEL_SPEED = 0x05,  // ripristina velocita' non-buffered
+  WKT_MERGE = 0x06          // + c1 + c2 (prosign)
+};
+
+// ---- stato del parser ------------------------------------------------------
+static bool wkPttState = false;  // stato PTT virtuale (comando 0x18)
+static uint8_t wkCmd = 0xFF;  // 0xFF = nessun comando in corso
+static uint8_t wkParams[16];
+static uint8_t wkIdx = 0;
+static uint8_t wkNeed = 0;
+static uint16_t wkSkip = 0;      // byte da scartare (Admin 13 upload EEPROM)
+static bool wkEchoNext = false;  // Admin 4: il prossimo byte va rimandato indietro
+static unsigned long wkLastByte = 0;
+static unsigned long wkIdleSince = 0;
+
+static void wkWrite(uint8_t b) {
+  if (wkFromBle) wkBleTxPush(b);
+  else Serial.write(b);
 }
 
-// ---------------------------------------------------------------------------
-// winkeyUpdateStatus() - invia status se cambiato o ogni 500ms
-// ---------------------------------------------------------------------------
-void winkeyUpdateStatus() {
-  uint8_t status = winkeyBuildStatus();
-  unsigned long now = millis();
-  if (status != winkeyStatusByte || (now - winkeyLastStatus > 500)) {
-    Serial.write(status);
-    winkeyStatusByte = status;
-    winkeyLastStatus = now;
+static int wkBufLen() {
+  LOCK();
+  int n = buffer.length();
+  UNLOCK();
+  return n;
+}
+
+// Status byte: tag 110 + WAIT(4) BUSY(2) XOFF(0).  bit 3 = 0 (WK2: non pushbutton),
+// bit 1 BREAKIN viene inviato solo nella notifica di break-in (0xC6).
+static uint8_t winkeyStatus() {
+  uint8_t s = 0xC0;
+  if (wkTimeWait) s |= 0x10;
+  if (wkSending) s |= 0x04;
+  if (wkBufLen() > WK_XOFF_LEVEL) s |= 0x01;
+  return s;
+}
+
+static void wkSendStatus() {
+  if (winkeyHostOpen) wkWrite(winkeyStatus());
+}
+
+// Accoda byte (testo o token) nel buffer di trasmissione.
+static void wkQueue(const uint8_t *bytes, int n, bool startsSending) {
+  bool wasEmpty;
+  LOCK();
+  wasEmpty = (buffer.length() == 0);
+  if (buffer.length() + n <= WK_BUF_MAX) {
+    for (int i = 0; i < n; i++) buffer += (char)bytes[i];
+    isBufferMode = true;
+  }
+  UNLOCK();
+  if (wasEmpty) postDisplay(DISP_KEYER_LABEL, 1);
+  if (startsSending && !wkSending) {
+    wkSending = true;
+    wkSendStatus();  // 0xC4: "inizio a trasmettere"
   }
 }
 
-// ---------------------------------------------------------------------------
-// winkeyApplyModeReg() - applica il mode register ai parametri interni
-//   WK3 Table 12:
-//   Bit 7: Disable paddle watchdog
-//   Bit 6: Paddle echoback
-//   Bit 5,4: Key mode: 00=IambicB, 01=IambicA, 10=Ultimatic, 11=Bug
-//   Bit 3: Paddle swap
-//   Bit 2: Serial echoback
-//   Bit 1: Autospace
-//   Bit 0: CT spacing
-// ---------------------------------------------------------------------------
+static void winkeyQueueText(uint8_t b) {
+  if (b >= 'a' && b <= 'z') b -= 32;  // minuscole = maiuscole (come K3NG)
+  if (b == '<') {                     // AR
+    const uint8_t t[3] = { WKT_MERGE, 'A', 'R' };
+    wkQueue(t, 3, true);
+    return;
+  }
+  if (b == '>') {  // BT
+    const uint8_t t[3] = { WKT_MERGE, 'B', 'T' };
+    wkQueue(t, 3, true);
+    return;
+  }
+  if (b > 0x5D) return;  // per specifica i codici > 0x5D sono ignorati
+  wkQueue(&b, 1, true);
+}
 
+// ---- token buffered (eseguiti da morseTask via sendFromBuffer) -------------
+int winkeyTokenLen(uint8_t tok) {
+  switch (tok) {
+    case WKT_SPEED:
+    case WKT_WAIT:
+    case WKT_KEYDN:
+    case WKT_PTT: return 2;
+    case WKT_MERGE: return 3;
+    default: return 1;
+  }
+}
+
+void winkeyRunToken(const uint8_t *t) {
+  switch (t[0]) {
+    case WKT_SPEED:
+      {
+        int v = constrain((int)t[1], MIN_WPM, MAX_WPM);
+        LOCK();
+        wpm = v;
+        calculateMorseTiming();
+        UNLOCK();
+        wkBufferedSpeed = true;
+        postDisplay(DISP_WPM, v);
+        break;
+      }
+    case WKT_CANCEL_SPEED:
+      if (wkBufferedSpeed && wkLastUnbufferedWpm > 0) {
+        LOCK();
+        wpm = wkLastUnbufferedWpm;
+        calculateMorseTiming();
+        UNLOCK();
+        postDisplay(DISP_WPM, wkLastUnbufferedWpm);
+      }
+      wkBufferedSpeed = false;
+      break;
+    case WKT_WAIT:
+      {
+        uint32_t ms = (uint32_t)(t[1] - 1) * 1000UL;
+        wkAbort = false;
+        wkTimeWait = true;
+        while (ms > 0 && !wkAbort) {
+          uint32_t slice = ms > 50 ? 50 : ms;
+          morseDelay(slice);
+          ms -= slice;
+        }
+        wkTimeWait = false;
+        break;
+      }
+    case WKT_KEYDN:
+      morseToneOn((int)((uint32_t)(t[1] - 1) * 1000UL));
+      break;
+    case WKT_PTT:
+      // Nessun pin PTT hardware: MORSE_OUT e' la linea di KEY, NON va usata come PTT.
+      wkPttState = (t[1] == 2);
+      break;
+    case WKT_MERGE:
+      sendMerged((char)t[1], (char)t[2]);
+      break;
+    default: break;
+  }
+}
+
+// Echo verso l'host del carattere trasmesso (chiamata da sendFromBuffer)
+void winkeyEchoChar(char c) {
+  if (!winkeyMode || !winkeyHostOpen) return;
+  uint8_t b = (uint8_t)c;
+  if (b < 0x20) return;
+  wkWrite(b);
+}
+
+// Il paddle ha priorita' sulla seriale: svuota il buffer e avvisa l'host.
+void winkeyPaddleBreakIn() {
+  clearBuffer();
+  wkAbort = true;
+  wkPaused = false;
+  if (wkSending) wkBreakinPending = true;
+}
+
+// ---- mode register / sidetone ----------------------------------------------
+//   Bit 7: disabilita watchdog paddle   Bit 6: echo paddle
+//   Bit 5,4: 00 IambicB, 01 IambicA, 10 Ultimatic, 11 Bug
+//   Bit 3: swap paddle   Bit 2: echo seriale   Bit 1: autospace   Bit 0: CT spacing
 static void winkeyApplyModeReg(uint8_t reg) {
   winkeyModeReg = reg;
-  uint8_t keyerMode = (reg >> 4) & 0x03;  // bit 5,4
+  uint8_t keyerMode = (reg >> 4) & 0x03;
   LOCK();
   switch (keyerMode) {
     case 0: currentMode = IAMBIC_B; break;
     case 1: currentMode = IAMBIC_A; break;
     default: currentMode = MANUAL; break;  // Ultimatic/Bug -> MANUAL
   }
-  paddleReversed = (reg & 0x08) != 0;  // bit 3
+  paddleReversed = (reg & 0x08) != 0;
   UNLOCK();
   postDisplay(DISP_IAMBIC_MODE, (int32_t)currentMode);
 }
 
-// ---------------------------------------------------------------------------
-// winkeyApplySidetone() - formula WK3: freq = 62500/nn
-//   bit 7 = paddle only sidetone (ignorato, nessun HW dedicato)
-//   Tabella fissa WK1/WK2 per val 1-10 (spec Table 7)
-// ---------------------------------------------------------------------------
+// WK2: nn = 1..10 -> 4000/nn Hz.  WK3: valori piu' alti = 62500/nn Hz.
 static void winkeyApplySidetone(uint8_t nn) {
-  uint8_t val = nn & 0x7F;  // strip paddle-only bit
-  int freq = 600;
+  uint8_t val = nn & 0x7F;  // bit 7 = paddle-only (ignorato)
+  int freq;
   if (val == 0) {
     freq = MIN_FREQ;
+  } else if (val <= 10) {
+    freq = 4000 / val;
   } else {
-    switch (val) {
-      case 1: freq = 4000; break;
-      case 2: freq = 2000; break;
-      case 3: freq = 1333; break;
-      case 4: freq = 1000; break;
-      case 5: freq = 800; break;
-      case 6: freq = 666; break;
-      case 7: freq = 571; break;
-      case 8: freq = 500; break;
-      case 9: freq = 444; break;
-      case 10: freq = 400; break;
-      default:
-        // WK3 mode continuo: 62500/val
-        freq = (int)(62500 / val);
-        break;
-    }
+    freq = (int)(62500 / val);
   }
   freq = constrain(freq, MIN_FREQ, MAX_FREQ);
   LOCK();
@@ -6433,497 +6700,493 @@ static void winkeyApplySidetone(uint8_t nn) {
   postDisplay(DISP_FREQ, freq);
 }
 
-// ---------------------------------------------------------------------------
-// winkeyHandleAdmin() - comandi Admin <00><subcmd>
-// ---------------------------------------------------------------------------
-void winkeyHandleAdmin(uint8_t subcmd) {
-  switch (subcmd) {
-    case 0x00:  // Calibrate - ignorato in WK2/WK3
+static uint8_t winkeySidetoneCode() {
+  int nn = (int)(4000.0f / (float)audioTone + 0.5f);
+  return (uint8_t)constrain(nn, 1, 10);
+}
+
+static void winkeySetWpm(int v) {
+  int newSpeed = constrain(v, MIN_WPM, MAX_WPM);
+  LOCK();
+  wpm = newSpeed;
+  calculateMorseTiming();
+  UNLOCK();
+  wkLastUnbufferedWpm = newSpeed;
+  wkBufferedSpeed = false;
+  postDisplay(DISP_WPM, newSpeed);
+}
+
+static void winkeySetWeight(uint8_t w) {
+  w = constrain(w, 10, 90);
+  LOCK();
+  spacing_Weight = w / 50.0f;
+  calculateMorseTiming();
+  UNLOCK();
+}
+
+static void winkeySetRatio(uint8_t r) {
+  r = constrain(r, 33, 66);
+  LOCK();
+  dahRatio = 3.0f * (r / 50.0f);
+  calculateMorseTiming();
+  UNLOCK();
+}
+
+static void winkeySetFarnsworth(int f) {
+  LOCK();
+  if (f == 0) {
+    farnsworthEnabled = false;
+  } else {
+    farnsworthWPM = constrain(f, 5, max(5, wpm - 1));
+    farnsworthEnabled = true;
+  }
+  calculateMorseTiming();
+  UNLOCK();
+  postDisplay(DISP_FARNSWORTH, farnsworthEnabled ? (int32_t)farnsworthWPM : 0);
+}
+
+static void winkeySetTune(bool on) {
+  LOCK();
+  isTuneMode = on;
+  UNLOCK();
+  postDisplay(DISP_TUNE, on ? 1 : 0);
+}
+
+// ---- Admin -----------------------------------------------------------------
+// 15 byte di "Get Values" (Admin 7) / dump EEPROM
+static void winkeyWriteValues() {
+  wkWrite(winkeyModeReg);                                     // 1 mode
+  wkWrite((uint8_t)constrain(wpm, 0, 99));                    // 2 speed
+  wkWrite(winkeySidetoneCode());                              // 3 sidetone
+  wkWrite((uint8_t)constrain((int)(spacing_Weight * 50.0f + 0.5f), 10, 90));  // 4 weight
+  wkWrite(wkPttLead);                                         // 5 lead-in
+  wkWrite(wkPttTailTime);                                     // 6 tail
+  wkWrite(wkSpeedPotMin);                                     // 7 pot min
+  wkWrite(wkSpeedPotRange);                                   // 8 pot range
+  wkWrite(wkFirstExtension);                                  // 9 1st extension
+  wkWrite(wkKeyComp);                                         // 10 key comp
+  wkWrite(farnsworthEnabled ? (uint8_t)farnsworthWPM : 0);    // 11 farnsworth
+  wkWrite(wkPaddleSP);                                        // 12 paddle switchpoint
+  wkWrite((uint8_t)constrain((int)(dahRatio / 3.0f * 50.0f + 0.5f), 33, 66));  // 13 ratio
+  wkWrite(wkPinCfg);                                          // 14 pin config
+  wkWrite(0x00);                                              // 15 (non usato)
+}
+
+// Messaggi standalone 1..6 -> messaggi memorizzati della tastiera
+static void winkeySendStoredMessage(uint8_t n) {
+  String m;
+  switch (n) {
+    case 1: m = cqMessage; break;
+    case 2: m = nameMessage; break;
+    case 3: m = antRigMessage; break;
+    case 4: m = qthMessage; break;
+    case 5: m = rstMessage; break;
+    case 6: m = testMessage; break;
+    default: return;
+  }
+  if (m.length() == 0) return;
+  addToBuffer(m);
+  if (!wkSending) {
+    wkSending = true;
+    wkSendStatus();
+  }
+}
+
+static void winkeyResetParser() {
+  wkCmd = 0xFF;
+  wkIdx = 0;
+  wkNeed = 0;
+  wkSkip = 0;
+  wkEchoNext = false;
+}
+
+static void winkeySetBaud(unsigned long baud) {
+  Serial.flush();
+  Serial.end();
+  Serial.begin(baud);
+}
+
+static void winkeyReset() {
+  clearBuffer();
+  wkAbort = true;
+  wkPaused = false;
+  wkSending = false;
+  wkBreakinPending = false;
+  wkBufferedSpeed = false;
+  winkeyHostOpen = false;
+  winkeyModeReg = 0x00;
+  winkeySetTune(false);
+  winkeyResetParser();
+  if (wkHighBaud) {
+    wkHighBaud = false;
+    winkeySetBaud(1200);
+  }
+}
+
+// <00><subcmd> [parametro]
+void winkeyHandleAdmin(uint8_t sub, uint8_t arg) {
+  switch (sub) {
+    case 0x00:  // Calibrate (storico): consuma 1 parametro, nessuna risposta
       break;
-    case 0x01:  // Reset - non inviato durante init normale
+    case 0x01:  // Reset
+      winkeyReset();
       break;
-    case 0x02:  // Host Open -> risponde con version byte SOLO (nessuna stringa debug!)
+    case 0x02:  // Host Open -> UN solo byte: la revisione
       winkeyHostOpen = true;
-      Serial.write(winkeyVersion);  // 0x23 = WK2 rev 2.3
-      winkeyLastStatus = millis();
+      wkWrite(winkeyVersion);
       break;
     case 0x03:  // Host Close
-      winkeyHostOpen = false;
+      winkeyReset();
       break;
-    case 0x04:  // Echo test - gestito nel parser
+    case 0x04:  // Echo test: gestito dal parser (rimanda il byte successivo)
       break;
-    case 0x05:  // Paddle A2D - non supportato WK3, restituisce 0
-      Serial.write((uint8_t)0x00);
+    case 0x05:  // Paddle A2D (storico)
+    case 0x06:  // Speed A2D  (storico)
+      wkWrite(0x00);
       break;
-    case 0x06:  // Speed A2D - non supportato WK3, restituisce 0
-      Serial.write((uint8_t)0x00);
+    case 0x07:  // Get Values: 15 byte
+      winkeyWriteValues();
       break;
-    case 0x07:  // Get Values - non supportato WK3, restituisce 0
-      Serial.write((uint8_t)0x00);
+    case 0x08:  // Debug / riservato
       break;
-    case 0x09:                      // Get FW Major Rev
-      Serial.write((uint8_t)0x02);  // WK2
+    case 0x09:  // Get cal: K3NG risponde 0x18 su WK2 per compatibilita'
+      wkWrite(0x18);
       break;
-    case 0x0A:  // Set WK1 Mode - disabilita pushbutton reporting
+    case 0x0A:  // Set WK1 mode
+    case 0x0B:  // Set WK2 mode (pushbutton reporting: nessun pushbutton hardware)
       break;
-    case 0x0B:  // Set WK2 Mode - abilita pushbutton reporting
+    case 0x0C:  // Dump EEPROM: 256 byte (0xA5 + 15 valori + riempimento)
+      wkWrite(0xA5);
+      winkeyWriteValues();
+      for (int i = 16; i < 256; i++) wkWrite(0x00);
       break;
-    case 0x0F:  // Load X1MODE con parametro extra - gestito nel parser
+    case 0x0D:  // Load EEPROM: i 256 byte successivi sono scartati dal parser
       break;
-    case 0x17:  // Get WK3 version (legacy)
-      Serial.write((uint8_t)0x31);
+    case 0x0E:  // Send standalone message 1..6
+      winkeySendStoredMessage(arg);
       break;
-    case 0x18:  // Get Calibration (WK3) — risponde con valore calibrazione (default 0)
-      Serial.write((uint8_t)0x00);
+    case 0x0F:  // Load X1MODE
+      wkX1Mode = arg;
       break;
-    default:
+    case 0x11:  // High baud (9600)
+      wkHighBaud = true;
+      winkeySetBaud(9600);
+      break;
+    case 0x12:  // Low baud (1200)
+      wkHighBaud = false;
+      winkeySetBaud(1200);
+      break;
+    case 0x16:  // Load X2MODE (WK3)
+      wkX2Mode = arg;
+      break;
+    default:  // 0x10 firmware update, 0x14 set WK3 mode, 0x15 Vcc...: ignorati
       break;
   }
 }
 
-// ---------------------------------------------------------------------------
-// wkParamCount[] - numero parametri per comando 0x00-0x1F
-//   CORREZIONI v70 vs v69:
-//   0x04 PTT Lead/Tail: 2 (era 1)
-//   0x05 Speed Pot Setup: 3 (era 1)
-//   0x0F Load Defaults: 15 (era 0) - CORREZIONE PRINCIPALE
-// ---------------------------------------------------------------------------
+// Parametri aggiuntivi che dipendono dal primo parametro (Admin e Pointer)
+static uint8_t winkeyExtraParams(uint8_t cmd, uint8_t first) {
+  if (cmd == 0x00) {
+    switch (first) {
+      case 0x00:
+      case 0x0E:
+      case 0x0F:
+      case 0x16: return 1;
+      default: break;
+    }
+  } else if (cmd == 0x16) {
+    if (first == 0x01 || first == 0x03) return 1;
+  }
+  return 0;
+}
+
+// Numero di parametri per comando 0x00-0x1F (dopo il byte comando)
 static const uint8_t wkParamCount[32] = {
-  1,   // 0x00 Admin (subcmd)
-  1,   // 0x01 Sidetone
-  1,   // 0x02 Set WPM
-  1,   // 0x03 Set Weighting
-  2,   // 0x04 PTT Lead/Tail [CORRETTO: era 1]
-  3,   // 0x05 Setup Speed Pot [CORRETTO: era 1]
-  1,   // 0x06 Set Pause State
-  0,   // 0x07 Get Speed Pot -> risponde subito
-  0,   // 0x08 Backspace
-  1,   // 0x09 Set PinConfig
-  0,   // 0x0A Clear Buffer
-  1,   // 0x0B Key Immediate
-  1,   // 0x0C Set HSCW
-  1,   // 0x0D Set Farnsworth WPM
-  1,   // 0x0E Set WinKeyer Mode
-  15,  // 0x0F Load Defaults [CORRETTO: era 0]
-  1,   // 0x10 Set 1st Extension
-  1,   // 0x11 Set KeyComp
-  1,   // 0x12 Set Paddle Switchpoint
-  0,   // 0x13 Null Command (NOP)
-  1,   // 0x14 Software Paddle
-  0,   // 0x15 Request Status
-  1,   // 0x16 Pointer Command
-  1,   // 0x17 Set Dit/Dah Ratio
-  1,   // 0x18 PTT On/Off (buffered)
-  1,   // 0x19 Key Buffered
-  1,   // 0x1A Wait for nn seconds
-  2,   // 0x1B Merge Letters
-  1,   // 0x1C Buffered Speed Change
-  1,   // 0x1D HSCW Speed Change (buffered)
-  0,   // 0x1E Cancel Buffered Speed Change
-  0    // 0x1F Buffered NOP
+  1,  // 0x00 Admin
+  1,  // 0x01 Sidetone
+  1,  // 0x02 Set WPM
+  1,  // 0x03 Weighting
+  2,  // 0x04 PTT lead/tail
+  3,  // 0x05 Speed pot setup
+  1,  // 0x06 Pause
+  0,  // 0x07 Get speed pot
+  0,  // 0x08 Backspace
+  1,  // 0x09 PinConfig
+  0,  // 0x0A Clear buffer
+  1,  // 0x0B Key immediate
+  1,  // 0x0C HSCW speed
+  1,  // 0x0D Farnsworth
+  1,  // 0x0E Mode register
+  15, // 0x0F Load defaults
+  1,  // 0x10 First extension
+  1,  // 0x11 Key compensation
+  1,  // 0x12 Paddle switchpoint
+  0,  // 0x13 NOP
+  1,  // 0x14 Software paddle
+  0,  // 0x15 Request status
+  1,  // 0x16 Pointer (+1 per sub 1 e 3)
+  1,  // 0x17 Dit/dah ratio
+  1,  // 0x18 PTT on/off (buffered)
+  1,  // 0x19 Key down n secondi (buffered)
+  1,  // 0x1A Wait n secondi (buffered)
+  2,  // 0x1B Merge letters (buffered)
+  1,  // 0x1C Speed change (buffered)
+  1,  // 0x1D HSCW speed (buffered) / selezione TX
+  0,  // 0x1E Cancel buffered speed
+  0   // 0x1F Buffered NOP
 };
 
-// ---------------------------------------------------------------------------
-// winkeyExecCmd() - esegue comando con parametri gia' ricevuti
-// ---------------------------------------------------------------------------
+// Esegue un comando con tutti i parametri gia' ricevuti
 void winkeyExecCmd(uint8_t cmd, uint8_t *p, uint8_t n) {
   switch (cmd) {
-
-    case 0x00:  // Admin
-      winkeyHandleAdmin(p[0]);
+    case 0x00: winkeyHandleAdmin(p[0], n > 1 ? p[1] : 0); break;
+    case 0x01: winkeyApplySidetone(p[0]); break;
+    case 0x02:  // Set WPM immediato (0 = leggi pot: non c'e' pot, ignorato)
+      if (p[0] != 0) winkeySetWpm(p[0]);
       break;
-
-    case 0x01:  // Sidetone frequency
-      winkeyApplySidetone(p[0]);
-      break;
-
-    case 0x02:  // Set WPM
-      {
-        int newSpeed = constrain((int)p[0], MIN_WPM, MAX_WPM);
-        LOCK();
-        wpm = newSpeed;
-        calculateMorseTiming();
-        UNLOCK();
-        postDisplay(DISP_WPM, newSpeed);
-        break;
-      }
-
-    case 0x03:  // Set Weighting (10-90, 50=normal)
-      {
-        uint8_t w = constrain(p[0], 10, 90);
-        float newWeight = w / 50.0f;
-        LOCK();
-        spacing_Weight = newWeight;
-        calculateMorseTiming();
-        UNLOCK();
-        break;
-      }
-
-    case 0x04:  // PTT Lead/Tail (2 bytes: lead x10ms, tail x10ms)
+    case 0x03: winkeySetWeight(p[0]); break;
+    case 0x04:
       wkPttLead = p[0];
       wkPttTailTime = p[1];
       break;
-
-    case 0x05:  // Setup Speed Pot (3 bytes: minWPM, range, unused)
-      // Nessun pot fisico: salviamo i valori per coerenza
+    case 0x05:
       wkSpeedPotMin = p[0];
       wkSpeedPotRange = p[1];
-      // p[2] ignorato (backward compat)
       break;
-
-    case 0x06:  // Set Pause State (non implementato)
-      break;
-
-    case 0x07:  // Get Speed Pot
-      // Nessun pot fisico: risponde con 0x80|0 (tag corretto, valore=0)
-      Serial.write((uint8_t)0x80);
-      break;
-
-    case 0x08:  // Backspace
+    case 0x06: wkPaused = (p[0] != 0); break;
+    case 0x07:  // Get speed pot: 0x80 | (wpm - min)
+      {
+        int v = wpm - (int)wkSpeedPotMin;
+        wkWrite((uint8_t)(0x80 | (constrain(v, 0, 63) & 0x3F)));
+        break;
+      }
+    case 0x08:  // Backspace: solo se l'ultimo elemento e' un carattere
       LOCK();
-      if (buffer.length() > 0) buffer.remove(buffer.length() - 1);
+      if (buffer.length() > 0 && (uint8_t)buffer.charAt(buffer.length() - 1) >= 0x20)
+        buffer.remove(buffer.length() - 1);
       UNLOCK();
       break;
-
-    case 0x09:  // Set PinConfig
-      wkPinCfg = p[0];
-      break;
-
-    case 0x0A:  // Clear Buffer
+    case 0x09: wkPinCfg = p[0]; break;
+    case 0x0A:  // Clear buffer: annulla anche pausa, tune e cambio velocita' buffered
       clearBuffer();
+      wkAbort = true;
+      wkPaused = false;
+      if (isTuneMode) winkeySetTune(false);
+      if (wkBufferedSpeed && wkLastUnbufferedWpm > 0) winkeySetWpm(wkLastUnbufferedWpm);
+      if (wkSending) {
+        wkSending = false;
+        wkSendStatus();
+      }
       postDisplay(DISP_CLEAR);
       break;
-
-    case 0x0B:  // Key Immediate (tune)
-      if (p[0] == 1) {
-        LOCK();
-        isTuneMode = true;
-        UNLOCK();
-        postDisplay(DISP_TUNE, 1);
-      } else {
-        LOCK();
-        isTuneMode = false;
-        UNLOCK();
-        postDisplay(DISP_TUNE, 0);
-      }
+    case 0x0B: winkeySetTune(p[0] != 0); break;  // Key immediate
+    case 0x0C:                                   // HSCW: nn*100 lpm -> wpm = lpm/5
+      if (p[0] != 0) winkeySetWpm((int)p[0] * 100 / 5);
       break;
-
-    case 0x0C:  // Set HSCW WPM (60-100)
-      {
-        int newSpeed = constrain((int)p[0], 60, MAX_WPM);
-        LOCK();
-        wpm = newSpeed;
-        calculateMorseTiming();
-        UNLOCK();
-        postDisplay(DISP_WPM, newSpeed);
-        break;
-      }
-
-    case 0x0D:  // Set Farnsworth WPM
-      {
-        LOCK();
-        if (p[0] == 0) {
-          farnsworthEnabled = false;
-          calculateMorseTiming();
-        } else {
-          farnsworthWPM = constrain((int)p[0], 5, wpm - 1);
-          farnsworthEnabled = true;
-          calculateMorseTiming();
-        }
-        UNLOCK();
-        // Aggiorna UI via queue (thread-safe) invece di chiamate LVGL dirette
-        postDisplay(DISP_FARNSWORTH);
-        break;
-      }
-
-    case 0x0E:  // Set WinKeyer Mode register
+    case 0x0D: winkeySetFarnsworth(p[0]); break;
+    case 0x0E: winkeyApplyModeReg(p[0]); break;
+    case 0x0F:  // Load defaults: mode, wpm, sidetone, weight, lead, tail, potMin, potRange,
+                // X2/1stExt, keycomp, farns, paddleSP, ratio, pincfg, X1
       winkeyApplyModeReg(p[0]);
+      if (p[1] != 0) winkeySetWpm(p[1]);
+      winkeyApplySidetone(p[2]);
+      winkeySetWeight(p[3]);
+      wkPttLead = p[4];
+      wkPttTailTime = p[5];
+      wkSpeedPotMin = p[6];
+      wkSpeedPotRange = p[7];
+      wkX2Mode = p[8];
+      wkKeyComp = p[9];
+      winkeySetFarnsworth(p[10]);
+      wkPaddleSP = p[11];
+      winkeySetRatio(p[12]);
+      wkPinCfg = p[13];
+      wkX1Mode = p[14];
       break;
+    case 0x10: wkFirstExtension = p[0]; break;
+    case 0x11: wkKeyComp = p[0]; break;
+    case 0x12: wkPaddleSP = p[0]; break;
+    case 0x13: break;                    // NOP
+    case 0x14: break;                    // software paddle: non supportato
+    case 0x15: wkWrite(winkeyStatus()); break;  // risposta sempre, anche a host chiuso
+    case 0x16: break;                    // pointer: parametri consumati, ignorato
+    case 0x17: winkeySetRatio(p[0]); break;
 
-    // --- 0x0F Load Defaults (15 parametri, ordine WK3 spec Table 13) ---
-    // 1)Mode 2)WPM 3)Sidetone 4)Weight 5)LeadIn 6)Tail
-    // 7)MinWPM 8)WPMRange 9)X2Mode 10)KeyComp 11)Farns
-    // 12)PaddleSP 13)Ratio 14)PinCfg 15)X1Mode
-    case 0x0F:
+    // ---- buffered: in coda con il testo, eseguiti in ordine ----
+    case 0x18:
       {
-        winkeyApplyModeReg(p[0]);  // 1) Mode
-        {
-          int newSpeed = constrain((int)p[1], MIN_WPM, MAX_WPM);
-          LOCK();
-          wpm = newSpeed;
-          calculateMorseTiming();
-          UNLOCK();
-          postDisplay(DISP_WPM, newSpeed);
-        }                           // 2) WPM
-        winkeyApplySidetone(p[2]);  // 3) Sidetone
-        {
-          uint8_t w = constrain(p[3], 10, 90);
-          LOCK();
-          spacing_Weight = w / 50.0f;
-          calculateMorseTiming();
-          UNLOCK();
-        }                        // 4) Weight
-        wkPttLead = p[4];        // 5) LeadIn
-        wkPttTailTime = p[5];    // 6) Tail
-        wkSpeedPotMin = p[6];    // 7) MinWPM
-        wkSpeedPotRange = p[7];  // 8) WPMRange
-        wkX2Mode = p[8];         // 9) X2Mode
-        wkKeyComp = p[9];        // 10) KeyComp
-        {
-          int fwpm = (int)p[10];
-          LOCK();
-          if (fwpm == 0) {
-            farnsworthEnabled = false;
-          } else {
-            farnsworthWPM = constrain(fwpm, 5, wpm - 1);
-            farnsworthEnabled = true;
-          }
-          calculateMorseTiming();
-          UNLOCK();
-          postDisplay(DISP_FARNSWORTH);
-        }                    // 11) Farnsworth
-        wkPaddleSP = p[11];  // 12) PaddleSP
-        {
-          uint8_t r = constrain(p[12], 33, 66);
-          float newRatio = 3.0f * (r / 50.0f);
-          LOCK();
-          dahRatio = newRatio;
-          calculateMorseTiming();
-          UNLOCK();
-        }                  // 13) Ratio
-        wkPinCfg = p[13];  // 14) PinCfg
-        wkX1Mode = p[14];  // 15) X1Mode
+        const uint8_t t[2] = { WKT_PTT, (uint8_t)(p[0] ? 2 : 1) };
+        wkQueue(t, 2, false);
         break;
       }
-
-    case 0x10:  // Set 1st Extension
-      wkFirstExtension = p[0];
-      break;
-
-    case 0x11:  // Set Key Compensation
-      wkKeyComp = p[0];
-      break;
-
-    case 0x12:  // Set Paddle Switchpoint
-      wkPaddleSP = p[0];
-      break;
-
-    case 0x13:  // Null / NOP
-      break;
-
-    case 0x14:  // Software Paddle (non implementato)
-      break;
-
-    case 0x15:  // Request WinKeyer Status
-      winkeyUpdateStatus();
-      break;
-
-    case 0x16:  // Pointer Command (non implementato)
-      break;
-
-    case 0x17:  // Set Dit/Dah Ratio (33-66, 50=normale 1:3)
+    case 0x19:
       {
-        uint8_t r = constrain(p[0], 33, 66);
-        float newRatio = 3.0f * (r / 50.0f);
-        LOCK();
-        dahRatio = newRatio;
-        calculateMorseTiming();
-        UNLOCK();
+        const uint8_t t[2] = { WKT_KEYDN, (uint8_t)(p[0] + 1) };
+        wkQueue(t, 2, true);
         break;
       }
-
-    case 0x18:  // PTT On/Off buffered (non implementato)
-      break;
-
-    case 0x19:  // Key Buffered (non implementato)
-      break;
-
-    case 0x1A:  // Wait for nn seconds buffered
-      wkPttTail = p[0];
-      break;
-
-    case 0x1B:  // Merge Letters (prosign) - non implementato
-      break;
-
-    case 0x1C:  // Buffered Speed Change
+    case 0x1A:
       {
-        int newSpeed = constrain((int)p[0], MIN_WPM, MAX_WPM);
-        LOCK();
-        wpm = newSpeed;
-        calculateMorseTiming();
-        UNLOCK();
-        postDisplay(DISP_WPM, newSpeed);
+        const uint8_t t[2] = { WKT_WAIT, (uint8_t)(p[0] + 1) };
+        wkQueue(t, 2, true);
         break;
       }
-
-    case 0x1D:  // HSCW Speed Change buffered (60-100 WPM)
+    case 0x1B:
       {
-        int newSpeed = constrain((int)p[0], 60, MAX_WPM);
-        LOCK();
-        wpm = newSpeed;
-        calculateMorseTiming();
-        UNLOCK();
-        postDisplay(DISP_WPM, newSpeed);
+        const uint8_t t[3] = { WKT_MERGE, p[0], p[1] };
+        wkQueue(t, 3, true);
         break;
       }
-
-    case 0x1E:  // Cancel Buffered Speed Change
+    case 0x1C:
+      {
+        const uint8_t t[2] = { WKT_SPEED, p[0] };
+        wkQueue(t, 2, false);
+        break;
+      }
+    case 0x1D:  // nn > 1: HSCW buffered; nn = 0/1: selezione TX (non supportata)
+      if (p[0] > 1) {
+        const uint8_t t[2] = { WKT_SPEED, (uint8_t)constrain((int)p[0] * 100 / 5, MIN_WPM, MAX_WPM) };
+        wkQueue(t, 2, false);
+      }
       break;
-
-    case 0x1F:  // Buffered NOP
-      break;
-
-    default:
-      break;
+    case 0x1E:
+      {
+        const uint8_t t[1] = { WKT_CANCEL_SPEED };
+        wkQueue(t, 1, false);
+        break;
+      }
+    case 0x1F: break;  // buffered NOP
+    default: break;
   }
 }
 
-// ---------------------------------------------------------------------------
-// checkSerialWinkey() - parser a macchina a stati WK3-compliant
-// ---------------------------------------------------------------------------
+// ---- housekeeping: status non sollecitati, XOFF, fine trasmissione, timeout --
+static void winkeyHousekeeping() {
+  unsigned long now = millis();
+
+  if (wkBleDisconnectPending) {
+    wkBleDisconnectPending = false;
+    if (wkFromBle) {  // host BLE sparito = Host Close implicito
+      winkeyReset();
+      wkFromBle = false;
+    }
+  }
+
+  // comando incompleto per troppo tempo -> reset del parser
+  if ((wkCmd != 0xFF || wkSkip || wkEchoNext) && (now - wkLastByte > WK_CMD_TIMEOUT_MS)) {
+    winkeyResetParser();
+    wkSendStatus();
+  }
+
+  // break-in dal paddle
+  if (wkBreakinPending) {
+    wkBreakinPending = false;
+    wkSending = false;
+    if (winkeyHostOpen) {
+      wkWrite(0xC6);  // BREAKIN | BUSY
+      wkWrite(0xC0);
+    }
+  }
+
+  // transizione XOFF
+  bool xoff = (wkBufLen() > WK_XOFF_LEVEL);
+  if (xoff != wkXoff) {
+    wkXoff = xoff;
+    if (winkeyHostOpen) wkWrite(winkeyStatus());
+  }
+
+  // fine trasmissione: buffer vuoto e nulla in uscita -> 0xC0
+  if (wkSending) {
+    if (wkBufLen() == 0 && !wkTxBusy) {
+      if (wkIdleSince == 0) {
+        wkIdleSince = now ? now : 1;
+      } else if (now - wkIdleSince >= 2) {
+        wkSending = false;
+        wkIdleSince = 0;
+        wkSendStatus();
+      }
+    } else {
+      wkIdleSince = 0;
+    }
+  } else {
+    wkIdleSince = 0;
+  }
+}
+
+// ---- parser a macchina a stati ---------------------------------------------
+static void winkeyFeedByte(uint8_t b) {
+  wkLastByte = millis();
+  if (wkSkip) {  // upload EEPROM: scarta
+    wkSkip--;
+    return;
+  }
+  if (wkEchoNext) {  // Admin 4: echo del byte successivo
+    wkEchoNext = false;
+    wkWrite(b);
+    return;
+  }
+  if (wkCmd == 0xFF) {
+    if (b >= 0x20) {  // testo CW
+      winkeyQueueText(b);
+      return;
+    }
+    wkCmd = b;  // byte comando
+    wkIdx = 0;
+    wkNeed = wkParamCount[b];
+    if (wkNeed == 0) {
+      winkeyExecCmd(wkCmd, wkParams, 0);
+      wkCmd = 0xFF;
+    }
+    return;
+  }
+  // byte di parametro
+  wkParams[wkIdx++] = b;
+  if (wkIdx == 1) {
+    if (wkCmd == 0x00 && b == 0x04) {  // Admin Echo
+      wkEchoNext = true;
+      wkCmd = 0xFF;
+      return;
+    }
+    if (wkCmd == 0x00 && b == 0x0D) {  // Admin Load EEPROM: 256 byte da scartare
+      wkSkip = 256;
+      wkCmd = 0xFF;
+      return;
+    }
+    wkNeed += winkeyExtraParams(wkCmd, b);
+  }
+  if (wkIdx >= wkNeed) {
+    winkeyExecCmd(wkCmd, wkParams, wkIdx);
+    wkCmd = 0xFF;
+  }
+}
+
 void checkSerialWinkey() {
-  static uint8_t wkCmd = 0xFF;
-  static uint8_t wkParams[16];  // max 15 per Load Defaults
-  static uint8_t wkParamIdx = 0;
-  static uint8_t wkParamNeed = 0;
-  static uint8_t wkPre = 0xFF;
-  if (Trainer::active()) {
-    wkPre = wkCmd = 0xFF;
-    wkParamIdx = wkParamNeed = 0;
+  if (Trainer::active()) {  // CW Trainer attivo: scarta l'input del protocollo e azzera il parser
+    winkeyResetParser();
+    wkBleRxTail = wkBleRxHead;
     for (unsigned i = 0; i < 128 && Serial.available(); ++i) Serial.read();
     return;
   }
-
-  // ---- Fase PRE-OPEN: accetta solo Admin <00><xx> ----
-  if (!winkeyHostOpen) {
-    while (Serial.available()) {
-      uint8_t b = Serial.read();
-      if (b == 0x13) {
-        wkPre = 0xFF;
-        continue;
-      }  // NOP
-      if (wkPre == 0x00) {
-        if (b == 0x02) {
-          winkeyHandleAdmin(0x02);  // Host Open
-          wkPre = 0xFF;
-          return;
-        }
-        if (b == 0x04) {
-          // Echo test pre-open
-          unsigned long t = millis();
-          while (!Serial.available() && millis() - t < 200)
-            ;
-          if (Serial.available()) {
-            uint8_t echo = Serial.read();
-            delay(10);
-            Serial.write(echo);
-          }
-          wkPre = 0xFF;
-          return;
-        }
-        wkPre = 0xFF;
-        continue;
-      }
-      wkPre = b;
-    }
-    return;
+  while (wkBleRxTail != wkBleRxHead) {  // BLE
+    uint8_t b = wkBleRx[wkBleRxTail];
+    wkBleRxTail = (wkBleRxTail + 1) % WK_BLE_RX_SIZE;
+    wkFromBle = true;
+    winkeyFeedByte(b);
   }
-
-  // ---- Fase POST-OPEN: parser completo ----
-  while (Serial.available()) {
-    uint8_t b = Serial.read();
-
-    if (wkCmd == 0xFF) {
-      // Byte ASCII -> testo CW da trasmettere (0x20-0x7E)
-      if (b >= 0x20 && b <= 0x7E) {
-        LOCK();
-        buffer += (char)b;
-        UNLOCK();
-        continue;
-      }
-      // Byte >= 0x80 -> prosign/special (WK legacy encoding)
-      if (b >= 0x80) {
-        switch (b) {
-          case 0x80:
-            LOCK();
-            buffer += " ";
-            UNLOCK();
-            break;
-          case 0x81:
-            LOCK();
-            buffer += "  ";
-            UNLOCK();
-            break;
-          case 0x82:
-            LOCK();
-            buffer += "+";
-            UNLOCK();
-            break;
-          case 0x83:
-            LOCK();
-            buffer += "=";
-            UNLOCK();
-            break;
-          case 0x84:
-            LOCK();
-            buffer += "...---";
-            UNLOCK();
-            break;
-          case 0x85:
-            LOCK();
-            buffer += "(";
-            UNLOCK();
-            break;
-          default: break;
-        }
-        continue;
-      }
-      // Byte comando (0x00-0x1F)
-      wkCmd = b;
-      wkParamIdx = 0;
-      wkParamNeed = wkParamCount[b];
-      if (wkParamNeed == 0) {
-        winkeyExecCmd(wkCmd, wkParams, 0);
-        wkCmd = 0xFF;
-      }
-      continue;
-    }
-
-    // Gestione speciale Admin Echo <00><04><byte>
-    if (wkCmd == 0x00 && wkParamIdx == 0 && b == 0x04) {
-      wkParams[0] = b;
-      unsigned long t = millis();
-      while (!Serial.available() && millis() - t < 200)
-        ;
-      if (Serial.available()) {
-        uint8_t echo = Serial.read();
-        Serial.write(echo);
-      }
-      wkCmd = 0xFF;
-      continue;
-    }
-
-    // Raccolta parametri normale
-    if (wkParamIdx < wkParamNeed) {
-      wkParams[wkParamIdx++] = b;
-    }
-    if (wkParamIdx >= wkParamNeed) {
-      winkeyExecCmd(wkCmd, wkParams, wkParamNeed);
-      wkCmd = 0xFF;
-    }
+  while (Serial.available()) {  // USB seriale
+    wkFromBle = false;
+    winkeyFeedByte(Serial.read());
   }
-
-  // Invio periodico status (ogni 500ms)
-  if (millis() - winkeyLastStatus > 500) {
-    winkeyUpdateStatus();
-  }
+  winkeyHousekeeping();
+  wkBleTxFlush();
 }
+
 
 // ============================================================================
 // TASKS
 // ============================================================================
 void morseTask(void *parameter) {
-  Serial.println("MorseTask started Core 0");
+  dbg.println("MorseTask started Core 0");
   vTaskDelay(2000 / portTICK_PERIOD_MS);  // attendi stabilizzazione pin paddle
   bool trainerInputArmed = false;
   uint32_t trainerReleasedSince = 0;
@@ -7051,6 +7314,11 @@ void morseTask(void *parameter) {
       continue;
     }
 
+    // WINKEY: il paddle ha priorita' sulla seriale (break-in)
+    if (winkeyMode && !bufEmpty && !beacon) {
+      if (digitalRead(PADDLE_DIT) == LOW || digitalRead(PADDLE_DAH) == LOW) winkeyPaddleBreakIn();
+    }
+
     // PADDLE (solo se buffer vuoto e non beacon)
     if (bufEmpty && !beacon) {
       checkPaddle();
@@ -7137,14 +7405,14 @@ static bool processWebCommand(const WebControl::Command &command) {
 }
 
 void serialTask(void *parameter) {
-  Serial.println("SerialTask started Core 0");
+  dbg.println("SerialTask started Core 0");
   while (true) {
     portENTER_CRITICAL(&rfLock);
     const bool trainer = Trainer::active();
     trainerSerialBusy = !trainer;
     portEXIT_CRITICAL(&rfLock);
     if (trainer) {
-      checkSerialBle();
+      if (!winkeyMode) checkSerialBle();
       checkSerialWinkey();
     } else {
       checkSerial();
@@ -7202,9 +7470,9 @@ void calculateMorseTiming() {
     charSpace = ditLength * 3.0f;   // Spazio carattere = 3 DIT
     wordSpace_ = ditLength * 7.0f;  // Spazio parola = 7 DIT
 
-    // Serial.printf("Timing QRSS%d: dit=%.0f ms (%.3f WPM)\n",
+    // dbg.printf("Timing QRSS%d: dit=%.0f ms (%.3f WPM)\n",
     //               (int)qrssMode, ditLength, 1200.0f / ditLength);
-    // Serial.printf("  dit=%.0f dah=%.0f el=%.0f ch=%.0f wrd=%.0f ms\n",
+    // dbg.printf("  dit=%.0f dah=%.0f el=%.0f ch=%.0f wrd=%.0f ms\n",
     //               ditLength, dahLength, elemSpace, charSpace, wordSpace_);
     return;
   }
@@ -7315,6 +7583,18 @@ void loop() {
     advertisePending = false;
     if (bleEnabled && !bleClientConnected && !radioRestartPending()) {
       logBleHeap("readvertising", NimBLEDevice::startAdvertising());
+    }
+  }
+
+  // WinKey: colore pulsante Mode quando l'host PC apre/chiude la connessione
+  {
+    static bool lastWkOpen = false;
+    static bool lastWkMode = false;
+    const bool wkNow = winkeyMode;
+    if (winkeyHostOpen != lastWkOpen || wkNow != lastWkMode) {
+      lastWkOpen = winkeyHostOpen;
+      lastWkMode = wkNow;
+      updateProtocolButton();
     }
   }
 
