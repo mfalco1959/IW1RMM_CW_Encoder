@@ -121,6 +121,7 @@ DacESP32 dac1(GPIO_NUM_26);
 #define PREF_BEACON_INT "bcnint"
 #define PREF_WPM "wpm"
 #define PREF_VOL "vol"
+#define PREF_PROTO "winkey"  // true = modalita' Winkey, false = K3NG (default)
 #define PREF_FREQ "freq"
 // Prefisso chiavi NVS per memorie K3NG A-Z
 // La chiave sarà "mem_A", "mem_B", ... "mem_Z"
@@ -1239,6 +1240,10 @@ void setup() {
   preferences.begin("cyd-morse", false);
   loadPreferences();
   preferences.end();
+  if (winkeyMode) {  // ultima modalita' = Winkey: seriale subito a 1200 baud
+    Serial.flush();
+    Serial.begin(1200);
+  }
   ClockSettings::load();
   dbg.println("Step 2: Pins...");
   bleSend("Step 2: Pins...\n");
@@ -1304,6 +1309,7 @@ void savePreferences() {
   preferences.putBool(PREF_PAD_REV, paddleReversed);
   preferences.putInt(PREF_BEACON_INT, beaconIntervalSec);
   preferences.putInt("contestcnt", contestCounter);
+  preferences.putBool(PREF_PROTO, winkeyMode);  // ricorda K3NG / Winkey al riavvio
   preferences.end();
 }
 // Salva UNA memoria K3NG in NVS (chiamata dopo ogni \P)
@@ -1340,6 +1346,7 @@ void loadPreferences() {
   paddleReversed = preferences.getBool(PREF_PAD_REV, false);
   beaconIntervalSec = preferences.getInt(PREF_BEACON_INT, 60);
   contestCounter = preferences.getInt("contestcnt", 1);
+  winkeyMode = preferences.getBool(PREF_PROTO, false);
 
   // CARICAMENTO MESSAGGI (Fondamentale!)
   cqMessage = preferences.getString("msg0", "CQ CQ DE IW1RMM IW1RMM K");
@@ -2625,9 +2632,9 @@ void createTabSettings() {
   btnProtocol = lv_btn_create(tabSettings);
   lv_obj_set_size(btnProtocol, 140, 32);
   lv_obj_set_pos(btnProtocol, 10, 50);
-  lv_obj_set_style_bg_color(btnProtocol, lv_color_hex(0x00AA00), 0);  // verde = K3NG
+  lv_obj_set_style_bg_color(btnProtocol, lv_color_hex(winkeyMode ? 0x0066CC : 0x00AA00), 0);  // verde = K3NG, blu = Winkey
   lv_obj_t *lProt = lv_label_create(btnProtocol);
-  lv_label_set_text(lProt, "Mode: K3NG");
+  lv_label_set_text(lProt, winkeyMode ? "Mode: WINKEY" : "Mode: K3NG");
   lv_obj_set_style_text_font(lProt, &lv_font_montserrat_12, 0);
   lv_obj_center(lProt);
   lv_obj_add_event_cb(btnProtocol, onProtocolToggle, LV_EVENT_CLICKED, NULL);
@@ -4383,6 +4390,7 @@ void onProtocolToggle(lv_event_t *e) {
       dbg.println("Type \\H for help");
     }
   }
+  savePreferences();  // ricorda il protocollo scelto al prossimo riavvio
 }
 
 // ============================================================================
