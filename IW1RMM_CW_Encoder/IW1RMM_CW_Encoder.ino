@@ -868,6 +868,7 @@ void addToBuffer(String);
 void clearBuffer();
 void sendFromBuffer();
 void sendMorseChar(char);
+void updateProtocolButton();
 void sendMerged(char a, char b);
 int winkeyTokenLen(uint8_t tok);
 void winkeyRunToken(const uint8_t *t);
@@ -940,6 +941,51 @@ static inline void morseDelay(uint32_t ms) {
     vTaskDelay(1 / portTICK_PERIOD_MS);  // cede CPU ogni 1ms, non spreca Core 0
   }
 }
+// ---------- WinKey over BLE: byte-safe RX/TX rings ----------
+#define WK_BLE_RX_SIZE 512
+#define WK_BLE_TX_SIZE 512
+static uint8_t wkBleRx[WK_BLE_RX_SIZE];
+static volatile uint16_t wkBleRxHead = 0, wkBleRxTail = 0;  // callback BLE scrive, serialTask legge
+static uint8_t wkBleTx[WK_BLE_TX_SIZE];
+static volatile uint16_t wkBleTxHead = 0, wkBleTxTail = 0;  // serialTask/morseTask scrivono, serialTask svuota
+static portMUX_TYPE wkBleTxMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool wkFromBle = false;  // l'ultimo byte ricevuto arrivava da BLE -> rispondi su BLE
+volatile bool wkBleDisconnectPending = false;
+
+static void wkBleRxPush(uint8_t b) {
+  uint16_t next = (wkBleRxHead + 1) % WK_BLE_RX_SIZE;
+  if (next == wkBleRxTail) return;  // pieno: scarta
+  wkBleRx[wkBleRxHead] = b;
+  wkBleRxHead = next;
+}
+
+static void wkBleTxPush(uint8_t b) {
+  portENTER_CRITICAL(&wkBleTxMux);
+  uint16_t next = (wkBleTxHead + 1) % WK_BLE_TX_SIZE;
+  if (next != wkBleTxTail) {
+    wkBleTx[wkBleTxHead] = b;
+    wkBleTxHead = next;
+  }
+  portEXIT_CRITICAL(&wkBleTxMux);
+}
+
+// Un chunk da max 20 byte per chiamata; richiamata ad ogni ciclo di serialTask.
+// NimBLE: notify(dati, lunghezza, connHandle) verso il peer che ha attivato le notifiche.
+static void wkBleTxFlush() {
+  const uint16_t peer = bleNotifyPeer.load();
+  if (!bleEnabled || !bleClientConnected || !bleTxCharacteristic || peer == BLE_HS_CONN_HANDLE_NONE) {
+    wkBleTxTail = wkBleTxHead;  // nessun client in ascolto: butta via
+    return;
+  }
+  uint8_t chunk[20];
+  size_t n = 0;
+  while (wkBleTxTail != wkBleTxHead && n < sizeof(chunk)) {
+    chunk[n++] = wkBleTx[wkBleTxTail];
+    wkBleTxTail = (wkBleTxTail + 1) % WK_BLE_TX_SIZE;
+  }
+  if (n) bleTxCharacteristic->notify(chunk, n, peer);
+}
+
 // ============================================================================
 // BLE CALLBACKS
 // ============================================================================
@@ -955,6 +1001,7 @@ class MyServerCallbacks : public NimBLEServerCallbacks {
     bleNotifyPeer = BLE_HS_CONN_HANDLE_NONE;
     bleClientConnected = false;
     bleUiUpdatePending = true;
+    if (winkeyMode) wkBleDisconnectPending = true;  // host BLE sparito = Host Close implicito
     if (bleEnabled) bleReadvertise = true;
   }
 };
@@ -972,6 +1019,10 @@ class MyCallbacks : public NimBLECharacteristicCallbacks {
     const auto &value = pCharacteristic->getValue<const NimBLEAttValue &>();
     const uint8_t *data = value.data();
     const size_t length = value.size();
+    if (winkeyMode) {  // WinKey: protocollo binario, i byte 0x00 sono validi (niente troncamento)
+      for (size_t i = 0; i < length; ++i) wkBleRxPush(data[i]);
+      return;
+    }
     for (size_t i = 0; i < length && data[i] != 0; ++i) {
       const uint8_t c = data[i];
       if (!discardLine) {
@@ -3115,7 +3166,7 @@ void bleSetupTask(void *param) {
 
   logBleHeap("before_tx", 1, uxTaskGetStackHighWaterMark(nullptr));
   bleTxCharacteristic = service->createCharacteristic(BLE_CHARACTERISTIC_UUID_TX, NIMBLE_PROPERTY::NOTIFY);
-  auto *rx = service->createCharacteristic(BLE_CHARACTERISTIC_UUID_RX, NIMBLE_PROPERTY::WRITE);
+  auto *rx = service->createCharacteristic(BLE_CHARACTERISTIC_UUID_RX, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   if (!bleTxCharacteristic || !rx) {
     failBleSetup("characteristic_failed");
     vTaskDelete(nullptr);
@@ -3276,6 +3327,7 @@ void onBleToggle(lv_event_t *e) {
   updateBleButton();
 }
 void bleSend(const String &data) {
+  if (winkeyMode) return;  // in WinKey il canale BLE trasporta solo protocollo binario
   if (!bleEnabled || !bleClientConnected || !bleTxCharacteristic) return;
   const uint16_t peer = bleNotifyPeer.load();
   if (peer != BLE_HS_CONN_HANDLE_NONE && data.length() && data.length() <= BLE_ATT_ATTR_MAX_LEN) {
@@ -4393,6 +4445,16 @@ void onProtocolToggle(lv_event_t *e) {
     }
   }
   savePreferences();  // ricorda il protocollo scelto al prossimo riavvio
+}
+
+// Colore pulsante Mode: K3NG = verde, WINKEY = blu, WINKEY + host PC connesso = verde
+void updateProtocolButton() {
+  if (!btnProtocol) return;
+  uint32_t col;
+  if (!winkeyMode) col = 0x00AA00;          // K3NG
+  else if (winkeyHostOpen) col = 0x00AA00;  // WinKey con host aperto
+  else col = 0x0066CC;                      // WinKey in attesa
+  lv_obj_set_style_bg_color(btnProtocol, lv_color_hex(col), 0);
 }
 
 // ============================================================================
@@ -5865,8 +5927,8 @@ void checkSerial() {
     }
     return;
   }
-  // Prima leggi da BLE (se abilitato)
-  checkSerialBle();
+  // Prima leggi da BLE (se abilitato). In WinKey i byte BLE sono protocollo binario: li legge il parser.
+  if (!winkeyMode) checkSerialBle();
 
   // Switcha tra K3NG (ASCII) e Winkey (binario) in base a winkeyMode
   if (winkeyMode) {
@@ -6466,7 +6528,8 @@ static unsigned long wkLastByte = 0;
 static unsigned long wkIdleSince = 0;
 
 static void wkWrite(uint8_t b) {
-  Serial.write(b);
+  if (wkFromBle) wkBleTxPush(b);
+  else Serial.write(b);
 }
 
 static int wkBufLen() {
@@ -7001,6 +7064,14 @@ void winkeyExecCmd(uint8_t cmd, uint8_t *p, uint8_t n) {
 static void winkeyHousekeeping() {
   unsigned long now = millis();
 
+  if (wkBleDisconnectPending) {
+    wkBleDisconnectPending = false;
+    if (wkFromBle) {  // host BLE sparito = Host Close implicito
+      winkeyReset();
+      wkFromBle = false;
+    }
+  }
+
   // comando incompleto per troppo tempo -> reset del parser
   if ((wkCmd != 0xFF || wkSkip || wkEchoNext) && (now - wkLastByte > WK_CMD_TIMEOUT_MS)) {
     winkeyResetParser();
@@ -7043,63 +7114,73 @@ static void winkeyHousekeeping() {
 }
 
 // ---- parser a macchina a stati ---------------------------------------------
+static void winkeyFeedByte(uint8_t b) {
+  wkLastByte = millis();
+  if (wkSkip) {  // upload EEPROM: scarta
+    wkSkip--;
+    return;
+  }
+  if (wkEchoNext) {  // Admin 4: echo del byte successivo
+    wkEchoNext = false;
+    wkWrite(b);
+    return;
+  }
+  if (wkCmd == 0xFF) {
+    if (b >= 0x20) {  // testo CW
+      winkeyQueueText(b);
+      return;
+    }
+    wkCmd = b;  // byte comando
+    wkIdx = 0;
+    wkNeed = wkParamCount[b];
+    if (wkNeed == 0) {
+      winkeyExecCmd(wkCmd, wkParams, 0);
+      wkCmd = 0xFF;
+    }
+    return;
+  }
+  // byte di parametro
+  wkParams[wkIdx++] = b;
+  if (wkIdx == 1) {
+    if (wkCmd == 0x00 && b == 0x04) {  // Admin Echo
+      wkEchoNext = true;
+      wkCmd = 0xFF;
+      return;
+    }
+    if (wkCmd == 0x00 && b == 0x0D) {  // Admin Load EEPROM: 256 byte da scartare
+      wkSkip = 256;
+      wkCmd = 0xFF;
+      return;
+    }
+    wkNeed += winkeyExtraParams(wkCmd, b);
+  }
+  if (wkIdx >= wkNeed) {
+    winkeyExecCmd(wkCmd, wkParams, wkIdx);
+    wkCmd = 0xFF;
+  }
+}
+
 void checkSerialWinkey() {
   if (Trainer::active()) {  // CW Trainer attivo: scarta l'input del protocollo e azzera il parser
     winkeyResetParser();
+    wkBleRxTail = wkBleRxHead;
     for (unsigned i = 0; i < 128 && Serial.available(); ++i) Serial.read();
     return;
   }
-  while (Serial.available()) {
-    uint8_t b = Serial.read();
-    wkLastByte = millis();
-
-    if (wkSkip) {  // upload EEPROM: scarta
-      wkSkip--;
-      continue;
-    }
-    if (wkEchoNext) {  // Admin 4: echo del byte successivo
-      wkEchoNext = false;
-      wkWrite(b);
-      continue;
-    }
-
-    if (wkCmd == 0xFF) {
-      if (b >= 0x20) {  // testo CW
-        winkeyQueueText(b);
-        continue;
-      }
-      wkCmd = b;  // byte comando
-      wkIdx = 0;
-      wkNeed = wkParamCount[b];
-      if (wkNeed == 0) {
-        winkeyExecCmd(wkCmd, wkParams, 0);
-        wkCmd = 0xFF;
-      }
-      continue;
-    }
-
-    // byte di parametro
-    wkParams[wkIdx++] = b;
-    if (wkIdx == 1) {
-      if (wkCmd == 0x00 && b == 0x04) {  // Admin Echo
-        wkEchoNext = true;
-        wkCmd = 0xFF;
-        continue;
-      }
-      if (wkCmd == 0x00 && b == 0x0D) {  // Admin Load EEPROM: 256 byte da scartare
-        wkSkip = 256;
-        wkCmd = 0xFF;
-        continue;
-      }
-      wkNeed += winkeyExtraParams(wkCmd, b);
-    }
-    if (wkIdx >= wkNeed) {
-      winkeyExecCmd(wkCmd, wkParams, wkIdx);
-      wkCmd = 0xFF;
-    }
+  while (wkBleRxTail != wkBleRxHead) {  // BLE
+    uint8_t b = wkBleRx[wkBleRxTail];
+    wkBleRxTail = (wkBleRxTail + 1) % WK_BLE_RX_SIZE;
+    wkFromBle = true;
+    winkeyFeedByte(b);
+  }
+  while (Serial.available()) {  // USB seriale
+    wkFromBle = false;
+    winkeyFeedByte(Serial.read());
   }
   winkeyHousekeeping();
+  wkBleTxFlush();
 }
+
 
 // ============================================================================
 // TASKS
@@ -7331,7 +7412,7 @@ void serialTask(void *parameter) {
     trainerSerialBusy = !trainer;
     portEXIT_CRITICAL(&rfLock);
     if (trainer) {
-      checkSerialBle();
+      if (!winkeyMode) checkSerialBle();
       checkSerialWinkey();
     } else {
       checkSerial();
@@ -7502,6 +7583,18 @@ void loop() {
     advertisePending = false;
     if (bleEnabled && !bleClientConnected && !radioRestartPending()) {
       logBleHeap("readvertising", NimBLEDevice::startAdvertising());
+    }
+  }
+
+  // WinKey: colore pulsante Mode quando l'host PC apre/chiude la connessione
+  {
+    static bool lastWkOpen = false;
+    static bool lastWkMode = false;
+    const bool wkNow = winkeyMode;
+    if (winkeyHostOpen != lastWkOpen || wkNow != lastWkMode) {
+      lastWkOpen = winkeyHostOpen;
+      lastWkMode = wkNow;
+      updateProtocolButton();
     }
   }
 
