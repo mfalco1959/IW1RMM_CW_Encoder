@@ -4198,12 +4198,14 @@ void onFreqUp(lv_event_t *e) {
   audioTone = constrain(audioTone + 50, MIN_FREQ, MAX_FREQ);
   UNLOCK();
   updateStatusLabels();
+  savePreferences();
 }
 void onFreqDown(lv_event_t *e) {
   LOCK();
   audioTone = constrain(audioTone - 50, MIN_FREQ, MAX_FREQ);
   UNLOCK();
   updateStatusLabels();
+  savePreferences();
 }
 
 // [FIX-1] onIambicMode: aggiorna solo variabile locale, il display
